@@ -79,6 +79,16 @@ _MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("next_attempt_at", "DATETIME"),
         ("dns_updated", "BOOLEAN DEFAULT 0"),
     ],
+    "dns_records": [
+        ("target_kind", "VARCHAR(16) DEFAULT ''"),
+        ("target_id", "VARCHAR(255) DEFAULT ''"),
+        ("tenant_id", "INTEGER"),
+        ("last_ip", "VARCHAR(64) DEFAULT ''"),
+        ("last_status", "VARCHAR(32) DEFAULT ''"),
+        ("last_at", "DATETIME"),
+        ("last_error", "VARCHAR(512)"),
+        ("last_failed_at", "DATETIME"),
+    ],
 }
 
 

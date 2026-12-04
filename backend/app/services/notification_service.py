@@ -1,14 +1,21 @@
-"""通知渠道服务：Telegram / 邮件。
+"""通知渠道服务：Telegram / 邮件 / Webhook。
 
 设计：
-- send_to_all(title, body)：聚合所有 enabled 渠道发送，单个渠道失败不影响其他
+- send_to_all(title, body, event="notification")：聚合所有 enabled 渠道发送，单个渠道失败不影响其他
 - 函数内部自行创建 DB session（SessionLocal），可在 worker、定时任务等
   无请求上下文的地方调用；异步上下文中请用 asyncio.to_thread 包裹
 - Telegram：httpx POST Bot API；Email：smtplib 纯文本邮件
+- Webhook：httpx POST JSON 到配置的 URL；配了密钥时用 HMAC-SHA256
+  对原始请求体签名，放 X-ZyPanel-Signature 头；密钥经 Fernet 加密存储
+  （注意：Telegram bot_token / SMTP 密码目前是明文存 config_json、仅输出
+  脱敏，webhook_secret 比它们多做了一层 Fernet 加密）
 """
+import hashlib
+import hmac
 import json
 import logging
 import smtplib
+from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from email.utils import formatdate
 
@@ -21,9 +28,38 @@ log = logging.getLogger(__name__)
 
 TELEGRAM_TIMEOUT_SEC = 15
 SMTP_TIMEOUT_SEC = 20
+WEBHOOK_TIMEOUT_SEC = 10
 
 # 需要脱敏的敏感字段
-SENSITIVE_FIELDS = {"bot_token", "smtp_pass"}
+SENSITIVE_FIELDS = {"bot_token", "smtp_pass", "webhook_secret"}
+
+# Fernet 密文固定以 gAAAAA 开头（0x80 版本字节 + 时间戳的 base64），用它区分明文与密文
+FERNET_PREFIX = "gAAAAA"
+
+
+def _get_fernet():
+    """复用 cloudflare_service 的 Fernet 实例（与 update_service 同款做法）。"""
+    from .cloudflare_service import _get_fernet as _cf_fernet
+
+    return _cf_fernet()
+
+
+def encrypt_webhook_secret(plain: str) -> str:
+    """明文密钥 → Fernet 密文。"""
+    return _get_fernet().encrypt(plain.encode()).decode()
+
+
+def decrypt_webhook_secret(value: str) -> str:
+    """密文 → 明文；非密文（历史明文）原样返回；解密失败记日志并返回空串。"""
+    if not value:
+        return ""
+    if not value.startswith(FERNET_PREFIX):
+        return value
+    try:
+        return _get_fernet().decrypt(value.encode()).decode()
+    except Exception:
+        log.warning("webhook_secret 解密失败（FERNET_KEY 与加密时不一致），本次不签名")
+        return ""
 
 
 def mask_value(value: str) -> str:
@@ -36,6 +72,37 @@ def mask_value(value: str) -> str:
 def mask_config(cfg: dict) -> dict:
     """返回脱敏后的配置副本（用于列表/详情输出）。"""
     return {k: (mask_value(str(v)) if k in SENSITIVE_FIELDS else v) for k, v in cfg.items()}
+
+
+def prepare_config_for_store(channel_type: str, new_cfg: dict, existing_cfg: dict | None = None) -> dict:
+    """入库前归一化配置（目前只处理 webhook_secret 的加密）。
+
+    - 非 webhook 渠道：原样返回。
+    - webhook_secret 为空串：删掉该键（表示清除密钥）。
+    - 值为脱敏回显（如 gAAA****）：恢复已存的值；无已存值则删掉该键。
+    - 已是 Fernet 密文（gAAAAA 开头）：原样保留。
+    - 其余明文：Fernet 加密后存入。
+    """
+    if channel_type != "webhook":
+        return new_cfg
+    cfg = dict(new_cfg)
+    if "webhook_secret" not in cfg:
+        return cfg
+    value = cfg.get("webhook_secret")
+    if not value:
+        cfg.pop("webhook_secret", None)
+        return cfg
+    if isinstance(value, str) and value.endswith("****"):
+        stored = (existing_cfg or {}).get("webhook_secret")
+        if stored:
+            cfg["webhook_secret"] = stored
+        else:
+            cfg.pop("webhook_secret", None)
+        return cfg
+    if isinstance(value, str) and value.startswith(FERNET_PREFIX):
+        return cfg
+    cfg["webhook_secret"] = encrypt_webhook_secret(str(value))
+    return cfg
 
 
 def parse_config(raw: str | None) -> dict:
@@ -59,8 +126,8 @@ def _load_enabled() -> list[tuple[models.NotificationConfig, dict]]:
         db.close()
 
 
-def send_telegram(cfg: dict, title: str, body: str) -> tuple[bool, str]:
-    """发送 Telegram 消息。返回 (是否成功, 说明)。"""
+def send_telegram(cfg: dict, title: str, body: str, event: str = "notification") -> tuple[bool, str]:
+    """发送 Telegram 消息。返回 (是否成功, 说明)。event 仅为统一发送器签名，Telegram 不用。"""
     token = (cfg.get("bot_token") or "").strip()
     chat_id = str(cfg.get("chat_id") or "").strip()
     if not token or not chat_id:
@@ -79,8 +146,8 @@ def send_telegram(cfg: dict, title: str, body: str) -> tuple[bool, str]:
         return False, f"发送异常：{exc}"
 
 
-def send_email(cfg: dict, title: str, body: str) -> tuple[bool, str]:
-    """发送邮件（纯文本）。返回 (是否成功, 说明)。"""
+def send_email(cfg: dict, title: str, body: str, event: str = "notification") -> tuple[bool, str]:
+    """发送邮件（纯文本）。返回 (是否成功, 说明)。event 仅为统一发送器签名，邮件不用。"""
     host = (cfg.get("smtp_host") or "").strip()
     port = int(cfg.get("smtp_port") or 587)
     user = (cfg.get("smtp_user") or "").strip()
@@ -114,17 +181,48 @@ def send_email(cfg: dict, title: str, body: str) -> tuple[bool, str]:
         return False, f"发送异常：{exc}"
 
 
-_SENDERS = {"telegram": send_telegram, "email": send_email}
+def send_webhook(cfg: dict, title: str, body: str, event: str = "notification") -> tuple[bool, str]:
+    """POST JSON 到配置的 Webhook URL。返回 (是否成功, 说明)。
+
+    请求体：{"event", "title", "message", "source": "zy-panel", "time": ISO 8601 UTC}。
+    配了密钥时，对原始请求体做 HMAC-SHA256 签名放 X-ZyPanel-Signature 头。
+    2xx 视为成功；其余状态码 / 超时 / 连接失败只返回失败，不抛异常（不重试）。
+    """
+    url = (cfg.get("webhook_url") or "").strip()
+    if not url:
+        return False, "配置缺失：webhook_url"
+    payload = {
+        "event": event,
+        "title": title,
+        "message": body,
+        "source": "zy-panel",
+        "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    secret = decrypt_webhook_secret(str(cfg.get("webhook_secret") or ""))
+    if secret:
+        headers["X-ZyPanel-Signature"] = hmac.new(secret.encode(), body_bytes, hashlib.sha256).hexdigest()
+    try:
+        resp = httpx.post(url, content=body_bytes, headers=headers, timeout=WEBHOOK_TIMEOUT_SEC)
+        if 200 <= resp.status_code < 300:
+            return True, f"发送成功（HTTP {resp.status_code}）"
+        return False, f"Webhook 返回 {resp.status_code}：{resp.text[:200]}"
+    except Exception as exc:
+        return False, f"发送异常：{exc}"
 
 
-def send_to_one(cfg_obj: models.NotificationConfig, cfg: dict, title: str, body: str) -> dict:
+_SENDERS = {"telegram": send_telegram, "email": send_email, "webhook": send_webhook}
+
+
+def send_to_one(cfg_obj: models.NotificationConfig, cfg: dict, title: str, body: str, event: str = "notification") -> dict:
     """向单个渠道发送，返回结构化结果。"""
     sender = _SENDERS.get(cfg_obj.type)
     if sender is None:
         result = {"ok": False, "msg": f"不支持的渠道类型：{cfg_obj.type}"}
     else:
         try:
-            ok_flag, msg = sender(cfg, title, body)
+            ok_flag, msg = sender(cfg, title, body, event)
             result = {"ok": ok_flag, "msg": msg}
         except Exception as exc:  # 最后一道防线，保证不抛异常
             log.exception("通知渠道 %s 发送异常", cfg_obj.name)
@@ -132,13 +230,16 @@ def send_to_one(cfg_obj: models.NotificationConfig, cfg: dict, title: str, body:
     return {"id": cfg_obj.id, "name": cfg_obj.name, "type": cfg_obj.type, **result}
 
 
-def send_to_all(title: str, body: str) -> dict:
+def send_to_all(title: str, body: str, event: str = "notification") -> dict:
     """向所有启用的通知渠道发送。
+
+    event：事件标识，Webhook 请求体原样带出（Telegram/邮件不用）。
+    未传时为 "notification"；测试发送用 "test"。
 
     返回示例：
     {"sent": 2, "failed": 0,
      "results": [{"id":1,"name":"运维群","type":"telegram","ok":True,"msg":"发送成功"}, ...]}
     """
-    results = [send_to_one(obj, cfg, title, body) for obj, cfg in _load_enabled()]
+    results = [send_to_one(obj, cfg, title, body, event) for obj, cfg in _load_enabled()]
     ok_count = sum(1 for r in results if r["ok"])
     return {"sent": ok_count, "failed": len(results) - ok_count, "results": results}

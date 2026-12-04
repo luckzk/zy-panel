@@ -17,12 +17,13 @@ from ..services import notification_service as ns
 
 router = APIRouter(prefix="/notifications", tags=["通知"])
 
-VALID_TYPES = ("telegram", "email")
+VALID_TYPES = ("telegram", "email", "webhook")
 
 # 各类型创建时的必填配置项
 REQUIRED_FIELDS = {
     "telegram": ("bot_token", "chat_id"),
     "email": ("smtp_host", "to_addrs"),
+    "webhook": ("webhook_url",),
 }
 
 
@@ -54,7 +55,13 @@ def _to_out(c: models.NotificationConfig) -> dict:
 def _check_required(cfg: dict, channel_type: str) -> str | None:
     """返回缺失的必填项描述，无缺失返回 None。"""
     missing = [f for f in REQUIRED_FIELDS[channel_type] if not cfg.get(f)]
-    return "、".join(missing) if missing else None
+    if missing:
+        return "、".join(missing)
+    if channel_type == "webhook":
+        url = str(cfg.get("webhook_url") or "").strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return "webhook_url 须以 http:// 或 https:// 开头"
+    return None
 
 
 @router.get("", summary="通知渠道列表")
@@ -70,14 +77,16 @@ def create_config(
     user: models.User = Depends(get_current_user),
 ):
     if body.type not in VALID_TYPES:
-        return err(6001, f"不支持的渠道类型：{body.type}，可选 telegram / email", status=400)
+        return err(6001, f"不支持的渠道类型：{body.type}，可选 telegram / email / webhook", status=400)
     missing = _check_required(body.config_json, body.type)
     if missing:
         return err(6002, f"配置缺失必填项：{missing}", status=400)
     cfg = models.NotificationConfig(
         type=body.type,
         name=body.name,
-        config_json=json.dumps(body.config_json, ensure_ascii=False),
+        config_json=json.dumps(
+            ns.prepare_config_for_store(body.type, dict(body.config_json)), ensure_ascii=False
+        ),
         enabled=body.enabled,
     )
     db.add(cfg)
@@ -104,6 +113,7 @@ def update_config(
     if body.config_json is not None:
         merged = ns.parse_config(cfg.config_json)
         merged.update(body.config_json)  # 浅合并：只传要改的字段
+        merged = ns.prepare_config_for_store(cfg.type, merged, ns.parse_config(cfg.config_json))
         cfg.config_json = json.dumps(merged, ensure_ascii=False)
         missing = _check_required(merged, cfg.type)
         if missing:
@@ -138,5 +148,7 @@ def test_config(
     cfg = db.get(models.NotificationConfig, config_id)
     if cfg is None:
         return err(6003, "通知渠道不存在", status=404)
-    result = ns.send_to_one(cfg, ns.parse_config(cfg.config_json), "OCI 面板测试通知", "这是一条测试消息，说明该通知渠道工作正常。")
+    result = ns.send_to_one(
+        cfg, ns.parse_config(cfg.config_json), "zy-panel 测试通知", "这是一条测试消息，说明该通知渠道工作正常。", event="test"
+    )
     return ok(result)
