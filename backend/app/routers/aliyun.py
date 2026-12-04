@@ -1302,6 +1302,60 @@ def monitoring_overview(
         return err(3100, f"查询失败：{str(exc)[:200]}", status=500)
 
 
+# ---------------- CDT 流量 ----------------
+@router.get("/cdt-traffic", summary="CDT 流量（当月累计，定时采样最新值，只读）")
+def cdt_traffic(
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """返回最新一次采样：流量包、已用 GB、配额、可用状态、采样时间。
+
+    无样本时不编数字，available=False + 提示等下次采样；读数不可用时
+    used_gb 为 None（绝不用 0 冒充）。
+    """
+    from ..providers.aliyun import CDT_POOL_LABELS, CDT_POOL_QUOTAS, cdt_pool_of
+
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    sample = (
+        db.query(models.CdtTrafficSample)
+        .filter(models.CdtTrafficSample.tenant_id == tenant_id)
+        .order_by(models.CdtTrafficSample.id.desc())
+        .first()
+    )
+    if sample is None:
+        pool = cdt_pool_of(tenant.region or "")
+        return ok({
+            "tenant_id": tenant_id,
+            "pool": pool,
+            "pool_label": CDT_POOL_LABELS[pool],
+            "used_gb": None,
+            "quota_gb": CDT_POOL_QUOTAS[pool],
+            "used_pct": None,
+            "available": False,
+            "error": "暂无采样数据，定时采样每 5 分钟执行一次",
+            "error_kind": "no_data",
+            "sampled_at": None,
+        })
+    return ok({
+        "tenant_id": tenant_id,
+        "pool": sample.pool,
+        "pool_label": CDT_POOL_LABELS.get(sample.pool, sample.pool),
+        "used_gb": sample.used_gb,
+        "quota_gb": sample.quota_gb,
+        "used_pct": round(sample.used_gb / sample.quota_gb * 100, 2)
+        if sample.used_gb is not None and sample.quota_gb else None,
+        "available": sample.available,
+        "error": sample.error,
+        "error_kind": sample.error_kind,
+        "sampled_at": sample.sampled_at.isoformat() if sample.sampled_at else None,
+    })
+
+
 # ---------------- 新建实例（按量付费） ----------------
 class AliInstanceCreateIn(BaseModel):
     tenant_id: int

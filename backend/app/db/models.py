@@ -9,6 +9,7 @@
 - notification_configs: 通知渠道配置（Telegram / 邮件等）
 - operation_logs: 操作审计日志
 - ip_location_cache: IP 归属地缓存（ip-api.com 批量查询结果，TTL 30 天）
+- cdt_traffic_samples: CDT 流量定时采样（每租户每轮一池一行）
 """
 from datetime import datetime
 
@@ -253,7 +254,6 @@ class IpLocationCache(Base):
 
 class ConsoleConnection(Base):
     """串行控制台连接：OCI Instance Console Connection，私钥 Fernet 加密存储。"""
-
     __tablename__ = "console_connections"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -266,3 +266,24 @@ class ConsoleConnection(Base):
     state: Mapped[str] = mapped_column(String(32), default="CREATING")  # CREATING/ACTIVE/FAILED
     error: Mapped[str] = mapped_column(String(512), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class CdtTrafficSample(Base):
+    """CDT 流量采样：定时任务每轮为每个阿里云租户记一池一行。
+
+    pool：china（中国内地 20 GB/月）/ international（非中国内地 200 GB/月）。
+    used_gb 为 None 表示读数不可用（接口无明细/权限不足等），绝不写 0 冒充——
+    0 的含义是“本月没跑流量”，会把后续的流量保护悄悄关掉。
+    """
+
+    __tablename__ = "cdt_traffic_samples"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    pool: Mapped[str] = mapped_column(String(16), default="international")  # china / international
+    used_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quota_gb: Mapped[float] = mapped_column(Float, default=200.0)
+    available: Mapped[bool] = mapped_column(Boolean, default=True)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    error_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)  # permission / api / config / no_data
+    sampled_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
