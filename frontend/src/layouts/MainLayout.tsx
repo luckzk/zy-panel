@@ -31,6 +31,7 @@ import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../stores/auth';
 import { useThemeStore } from '../stores/theme';
 import { PageTransition } from '../components/motion';
+import AliyunHelpIcon from '../components/AliyunHelpPopover';
 
 const { Header, Sider, Content } = Layout;
 
@@ -139,7 +140,17 @@ export default function MainLayout() {
   const menuItems: MenuProps['items'] = [
     ...MENU_COMMON.map(toItem),
     { type: 'group' as const, label: 'OCI 专区', children: MENU_OCI.map(toItem) },
-    { type: 'group' as const, label: '阿里云专区', children: MENU_ALIYUN.map(toItem) },
+    {
+      type: 'group' as const,
+      // 分组标题右侧的“？”：悬停弹出最近阿里云新功能的逻辑讲解
+      label: (
+        <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+          <span>阿里云专区</span>
+          <AliyunHelpIcon />
+        </span>
+      ),
+      children: MENU_ALIYUN.map(toItem),
+    },
     { type: 'group' as const, label: '系统', children: MENU_SYSTEM.map(toItem) },
   ];
 
