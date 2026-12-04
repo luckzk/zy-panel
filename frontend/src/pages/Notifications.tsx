@@ -35,6 +35,7 @@ const { Text } = Typography;
 const TYPE_META: Record<NotificationType, { color: string; text: string }> = {
   telegram: { color: 'blue', text: 'Telegram' },
   email: { color: 'orange', text: '邮件' },
+  webhook: { color: 'purple', text: 'Webhook' },
 };
 
 interface ChannelFormValues {
@@ -49,6 +50,8 @@ interface ChannelFormValues {
   smtp_pass?: string;
   from_addr?: string;
   to_addrs?: string;
+  webhook_url?: string;
+  webhook_secret?: string;
 }
 
 /** 测试发送结果弹窗 */
@@ -160,6 +163,8 @@ export default function Notifications() {
       smtp_pass: '',
       from_addr: cfg.from_addr ?? '',
       to_addrs: Array.isArray(cfg.to_addrs) ? (cfg.to_addrs as string[]).join('\n') : (cfg.to_addrs ?? ''),
+      webhook_url: cfg.webhook_url ?? '',
+      webhook_secret: '',
     });
     setOpen(true);
   };
@@ -169,6 +174,11 @@ export default function Notifications() {
     if (values.type === 'telegram') {
       const cfg: Record<string, unknown> = { chat_id: values.chat_id?.trim() };
       if (values.bot_token?.trim()) cfg.bot_token = values.bot_token.trim();
+      return cfg;
+    }
+    if (values.type === 'webhook') {
+      const cfg: Record<string, unknown> = { webhook_url: values.webhook_url?.trim() };
+      if (values.webhook_secret?.trim()) cfg.webhook_secret = values.webhook_secret.trim();
       return cfg;
     }
     const addrs = (values.to_addrs ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
@@ -243,7 +253,9 @@ export default function Notifications() {
     }
   };
 
-  const isTelegram = (channelType ?? editing?.type ?? 'telegram') === 'telegram';
+  const formType = channelType ?? editing?.type ?? 'telegram';
+  const isTelegram = formType === 'telegram';
+  const isWebhook = formType === 'webhook';
 
   const columns: ColumnsType<NotificationChannel> = [
     { title: '名称', dataIndex: 'name', key: 'name', width: 180, render: (v: string) => v || '-' },
@@ -261,6 +273,7 @@ export default function Notifications() {
       render: (_, r) => {
         const cfg = r.config ?? {};
         if (r.type === 'telegram') return <span>chat_id: {cfg.chat_id ?? '-'}</span>;
+        if (r.type === 'webhook') return <span>{cfg.webhook_url ?? '-'}</span>;
         return (
           <span>
             {cfg.smtp_host ?? '-'}:{cfg.smtp_port ?? '-'} →{' '}
@@ -406,6 +419,7 @@ export default function Notifications() {
               options={[
                 { label: 'Telegram', value: 'telegram' },
                 { label: '邮件', value: 'email' },
+                { label: 'Webhook', value: 'webhook' },
               ]}
             />
           </Form.Item>
@@ -436,6 +450,46 @@ export default function Notifications() {
                       ，在返回的 JSON 里找 <Text code>&quot;chat&quot;:&#123;&quot;id&quot;: 数字&#125;</Text>。
                     </div>
                     <div>3. 注意：群组和频道的 chat id 是负数（超级群以 -100 开头），填的时候负号也要带上；getUpdates 返回空时，先给 bot 发消息再查。</div>
+                  </div>
+                }
+              />
+            </>
+          ) : isWebhook ? (
+            <>
+              <Form.Item
+                name="webhook_url"
+                label="Webhook 地址"
+                rules={[
+                  { required: true, message: '请输入 Webhook 地址' },
+                  { type: 'url', message: '须为合法的 http(s) 地址' },
+                ]}
+                tooltip="所有通知（换班、熔断、超限停机、均衡切换等）都会 POST JSON 到这个地址"
+              >
+                <Input placeholder="https://example.com/hooks/zy-panel" autoComplete="off" />
+              </Form.Item>
+              <Form.Item
+                name="webhook_secret"
+                label={editing ? '签名密钥（可选，留空表示不改）' : '签名密钥（可选）'}
+                tooltip="填了之后，每次请求会用它对请求体做 HMAC-SHA256 签名，放 X-ZyPanel-Signature 头；密钥加密存储"
+              >
+                <Input.Password placeholder="留空则不签名" autoComplete="new-password" />
+              </Form.Item>
+              <Alert
+                type="info"
+                showIcon={false}
+                style={{ marginTop: -12, marginBottom: 24 }}
+                message="请求格式"
+                description={
+                  <div style={{ fontSize: 12, lineHeight: 1.8 }}>
+                    <div>
+                      POST JSON，字段：<Text code>event</Text>（事件标识，如 test）、<Text code>title</Text>、
+                      <Text code>message</Text>、<Text code>source</Text>（固定 zy-panel）、
+                      <Text code>time</Text>（ISO 8601 UTC）。
+                    </div>
+                    <div>
+                      验签：<Text code>X-ZyPanel-Signature</Text> = HMAC-SHA256(密钥, 原始请求体) 的十六进制。
+                      接收端返回 2xx 视为送达；失败只记日志，不重试。
+                    </div>
                   </div>
                 }
               />

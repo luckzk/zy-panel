@@ -21,13 +21,17 @@ import {
   createDnsRecord,
   deleteDnsRecord,
   getCloudflareStatus,
+  getDnsBindTargets,
   listDnsRecords,
   pullDnsRecords,
   saveCloudflareToken,
+  setDnsBinding,
   syncDnsRecord,
   updateDnsRecord,
+  type DnsBindTarget,
   type DnsRecordDto,
 } from '../api/dns';
+import { listTenants, type TenantOption } from '../api/tenants';
 
 const TYPE_COLOR: Record<DnsRecordDto['type'], string> = {
   A: 'blue',
@@ -35,6 +39,26 @@ const TYPE_COLOR: Record<DnsRecordDto['type'], string> = {
   CNAME: 'green',
   TXT: 'orange',
 };
+
+/** DDNS 同步状态（后端 last_status） */
+const DDNS_STATUS_TAG: Record<string, { color: string; text: string }> = {
+  synced: { color: 'success', text: '已同步' },
+  skipped: { color: 'default', text: '已跳过' },
+  failed: { color: 'error', text: '同步失败' },
+  disabled: { color: 'warning', text: '未启用' },
+};
+
+const TARGET_KIND_TEXT: Record<string, string> = {
+  server: '保活实例',
+  group: '换班组',
+  balance: '均衡组',
+};
+
+function formatSyncTime(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
+}
 
 interface DnsFormValues {
   zone_name: string;
@@ -59,6 +83,16 @@ export default function Dns() {
   const [form] = Form.useForm<DnsFormValues>();
   const [tokenForm] = Form.useForm<{ api_token: string }>();
   const [pullForm] = Form.useForm<{ zone_name: string }>();
+  // ---- DDNS 绑定（Batch 4）----
+  const [bindOpen, setBindOpen] = useState(false);
+  const [bindRecord, setBindRecord] = useState<DnsRecordDto | null>(null);
+  const [bindTenants, setBindTenants] = useState<TenantOption[]>([]);
+  const [bindTenantId, setBindTenantId] = useState<number | undefined>(undefined);
+  const [bindTargets, setBindTargets] = useState<DnsBindTarget[]>([]);
+  const [bindTargetsLoading, setBindTargetsLoading] = useState(false);
+  const [bindKind, setBindKind] = useState<'server' | 'group' | 'balance'>('server');
+  const [bindSelected, setBindSelected] = useState<string | undefined>(undefined);
+  const [bindSaving, setBindSaving] = useState(false);
 
   const fetchAll = useCallback(async () => {
     setLoading(true);
@@ -158,6 +192,74 @@ export default function Dns() {
     }
   };
 
+  // ---- DDNS 绑定（Batch 4/5）：保活实例与换班组，均衡组随 Batch 6 开放 ----
+  const loadBindTargets = async (tenantId: number) => {
+    setBindTargetsLoading(true);
+    try {
+      setBindTargets(await getDnsBindTargets(tenantId));
+    } catch {
+      setBindTargets([]);
+    } finally {
+      setBindTargetsLoading(false);
+    }
+  };
+
+  const openBind = async (r: DnsRecordDto) => {
+    setBindRecord(r);
+    setBindTenantId(r.tenant_id ?? undefined);
+    setBindKind(r.target_kind === 'group' ? 'group' : r.target_kind === 'balance' ? 'balance' : 'server');
+    setBindSelected(r.target_id || undefined);
+    setBindTargets([]);
+    setBindOpen(true);
+    try {
+      const tenants = (await listTenants()).filter((t) => t.provider === 'aliyun');
+      setBindTenants(tenants);
+    } catch {
+      setBindTenants([]);
+    }
+    if (r.tenant_id) void loadBindTargets(r.tenant_id);
+  };
+
+  const onBindTenantChange = (tenantId: number) => {
+    setBindTenantId(tenantId);
+    setBindSelected(undefined);
+    void loadBindTargets(tenantId);
+  };
+
+  const doSaveBind = async () => {
+    if (!bindRecord) return;
+    setBindSaving(true);
+    try {
+      const res = await setDnsBinding(bindRecord.id, {
+        target_kind: bindSelected ? bindKind : '',
+        target_id: bindSelected ?? '',
+        tenant_id: bindSelected ? bindTenantId ?? null : null,
+      });
+      message.success(res.note ?? '绑定已保存');
+      setBindOpen(false);
+      fetchAll();
+    } catch {
+      /* 错误已由拦截器提示 */
+    } finally {
+      setBindSaving(false);
+    }
+  };
+
+  const doClearBind = async () => {
+    if (!bindRecord) return;
+    setBindSaving(true);
+    try {
+      const res = await setDnsBinding(bindRecord.id, { target_kind: '', target_id: '', tenant_id: null });
+      message.success(res.note ?? '绑定已解除');
+      setBindOpen(false);
+      fetchAll();
+    } catch {
+      /* 错误已由拦截器提示 */
+    } finally {
+      setBindSaving(false);
+    }
+  };
+
   const columns: ColumnsType<DnsRecordDto> = [
     { title: '域名', dataIndex: 'name', key: 'name', width: 220, ellipsis: true },
     { title: 'Zone', dataIndex: 'zone_name', key: 'zone_name', width: 160 },
@@ -185,9 +287,47 @@ export default function Dns() {
         r.cf_record_id ? <Tag color="success">已同步</Tag> : <Tag color="default">未同步</Tag>,
     },
     {
+      title: '绑定目标',
+      key: 'binding',
+      width: 200,
+      ellipsis: true,
+      render: (_, r) => {
+        if (!r.target_kind) return <span style={{ color: '#999' }}>未绑定</span>;
+        return (
+          <span title={r.target_id}>
+            <Tag color="blue">{TARGET_KIND_TEXT[r.target_kind] ?? r.target_kind}</Tag>
+            {r.target_id}
+          </span>
+        );
+      },
+    },
+    {
+      title: 'DDNS 同步',
+      key: 'ddns',
+      width: 220,
+      render: (_, r) => {
+        if (!r.target_kind) return <span style={{ color: '#999' }}>—</span>;
+        const tag = DDNS_STATUS_TAG[r.last_status] ?? { color: 'default', text: '未同步' };
+        return (
+          <div>
+            <Tag color={tag.color}>{tag.text}</Tag>
+            {r.last_ip && <div style={{ fontSize: 12 }}>{r.last_ip}</div>}
+            <div style={{ fontSize: 12, color: '#999' }}>
+              {r.last_at ? `上次同步 ${formatSyncTime(r.last_at)}` : '尚未同步'}
+            </div>
+            {r.last_status === 'failed' && r.last_error && (
+              <div style={{ fontSize: 12, color: '#cf1322' }} title={r.last_error}>
+                {r.last_error.length > 40 ? `${r.last_error.slice(0, 40)}…` : r.last_error}
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
       title: '操作',
       key: 'action',
-      width: 210,
+      width: 260,
       fixed: 'right',
       render: (_, record) => (
         <Space>
@@ -199,6 +339,9 @@ export default function Dns() {
             onClick={() => doSync(record.id)}
           >
             同步
+          </Button>
+          <Button type="link" size="small" onClick={() => openBind(record)}>
+            绑定
           </Button>
           <Button type="link" size="small" onClick={() => openModal(record)}>
             编辑
@@ -257,9 +400,78 @@ export default function Dns() {
         columns={columns}
         dataSource={filtered}
         loading={loading}
-        scroll={{ x: 1100 }}
+        scroll={{ x: 1500 }}
         pagination={{ showSizeChanger: true, showTotal: (t) => `共 ${t} 条记录` }}
       />
+
+      {/* DDNS 绑定 */}
+      <Modal
+        title={`DDNS 绑定：${bindRecord?.name ?? ''}`}
+        open={bindOpen}
+        onCancel={() => setBindOpen(false)}
+        onOk={doSaveBind}
+        confirmLoading={bindSaving}
+        destroyOnClose
+        footer={[
+          <Button key="clear" danger disabled={!bindRecord?.target_kind || bindSaving} onClick={doClearBind}>
+            解除绑定
+          </Button>,
+          <Button key="cancel" onClick={() => setBindOpen(false)}>
+            取消
+          </Button>,
+          <Button key="ok" type="primary" loading={bindSaving} onClick={doSaveBind}>
+            保存绑定
+          </Button>,
+        ]}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="绑定后对账自动跟随目标"
+          description="每 60 秒对账一次：目标在运行且公网 IP 变了，才会同步到 Cloudflare；IP 没变时零请求。目标停机或无公网 IP 时跳过，不动记录。换班组绑定跟随当前当班实例，换班进行中 15 分钟内对账不动记录、由换班结算统一改。均衡组绑定跟随当前在跑成员。"
+        />
+        <Form layout="vertical">
+          <Form.Item label="阿里云租户" required>
+            <Select
+              placeholder="选择租户"
+              value={bindTenantId}
+              onChange={onBindTenantChange}
+              options={bindTenants.map((t) => ({ label: `${t.name}（${t.region || ''}）`, value: t.id }))}
+            />
+          </Form.Item>
+          <Form.Item label="绑定类型" required>
+            <Select
+              value={bindKind}
+              onChange={(v: 'server' | 'group' | 'balance') => { setBindKind(v); setBindSelected(undefined); }}
+              options={[
+                { label: '保活实例', value: 'server' },
+                { label: '换班组（跟随当前当班实例）', value: 'group' },
+                { label: '均衡组（跟随当前在跑成员）', value: 'balance' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item label={bindKind === 'group' ? '换班组' : bindKind === 'balance' ? '均衡组' : '保活实例'} required>
+            <Select
+              placeholder={bindTenantId ? (bindKind === 'group' ? '选择换班组' : bindKind === 'balance' ? '选择均衡组' : '选择保活实例') : '请先选择租户'}
+              value={bindSelected}
+              onChange={setBindSelected}
+              loading={bindTargetsLoading}
+              disabled={!bindTenantId}
+              options={bindTargets
+                .filter((t) => t.target_kind === bindKind)
+                .map((t) => ({
+                  label: bindKind === 'group'
+                    ? `${t.group_name}（${t.rotation_mode_label ?? ''} · ${t.member_count ?? 0} 台 · 当班 ${t.duty_instance_name ?? '—'}${t.duty_public_ip ? ` · ${t.duty_public_ip}` : ''}）`
+                    : bindKind === 'balance'
+                      ? `${t.group_name}（每 ${t.eval_period_hours ?? ''} 小时评估 · ${t.member_count ?? 0} 台 · 在跑 ${t.running_instance_name ?? '—'}${t.running_public_ip ? ` · ${t.running_public_ip}` : ''}）`
+                      : `${t.instance_name}（${t.status}${t.public_ip ? ` · ${t.public_ip}` : ''}）`,
+                  value: t.target_id,
+                }))}
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
 
       {/* 新建 / 编辑 */}
       <Modal
