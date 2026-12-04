@@ -155,10 +155,10 @@ class CloudProvider(ABC):
     def list_instances(self, region_id: str | None = None) -> list[CloudInstance]:
         raise NotImplementedError
 
-    def get_instance(self, instance_id: str) -> CloudInstance:
+    def get_instance(self, instance_id: str, region_id: str | None = None) -> CloudInstance:
         raise NotImplementedError
 
-    def power_instance(self, instance_id: str, action: PowerAction) -> None:
+    def power_instance(self, instance_id: str, action: PowerAction, region_id: str | None = None) -> None:
         raise NotImplementedError
 
     def list_volumes(self) -> list[CloudVolume]:

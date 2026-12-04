@@ -23,6 +23,7 @@ router = APIRouter(prefix="/instances", tags=["实例管理"])
 class PowerAction(BaseModel):
     tenant_id: int
     action: str  # start | stop | reboot
+    region_id: str | None = None  # 阿里云地域 ID（不传则用租户默认地域）
 
 
 class RenameIn(BaseModel):
@@ -120,6 +121,7 @@ def list_instances(
 def get_instance(
     instance_id: str,
     tenant_id: int = Query(description="租户 ID（必填）"),
+    region_id: str | None = Query(default=None, description="阿里云地域 ID（不传则用租户默认地域）"),
     _user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -132,7 +134,7 @@ def get_instance(
         from ..providers.base import ProviderError
         try:
             provider = get_provider(tenant)
-            return ok(provider.get_instance(instance_id).to_dict())
+            return ok(provider.get_instance(instance_id, region_id=region_id).to_dict())
         except ProviderError as exc:
             return err(exc.code, exc.message, status=exc.http_status)
         except Exception:
@@ -172,7 +174,7 @@ def power_instance(instance_id: str, body: PowerAction, _user: models.User = Dep
                     allowed, reason = True, ""
                 if not allowed:
                     return err(3405, reason, status=403)
-            provider.power_instance(instance_id, PAction(body.action))
+            provider.power_instance(instance_id, PAction(body.action), region_id=body.region_id)
             if provider_id == "aliyun" and body.action == "start":
                 # 手动开机后强制核查 DDNS：读一次 Cloudflare 真实值，一致跳过 PUT。
                 # Best-effort：核查失败只记日志，不影响电源操作返回。实例刚开机、

@@ -75,12 +75,14 @@ class OciProvider(CloudProvider):
         items = self._call(instance_service.list_instances, self.tenant)
         return [self._to_instance(d) for d in items]
 
-    def get_instance(self, instance_id: str) -> CloudInstance:
+    def get_instance(self, instance_id: str, region_id: str | None = None) -> CloudInstance:
+        # OCI 按 home region 走，region_id 忽略（接口与阿里云保持一致）。
         self.require(Capability.INSTANCES)
         d = self._call(instance_service.get_instance_detail, self.tenant, instance_id)
         return self._to_instance(d)
 
-    def power_instance(self, instance_id: str, action: PowerAction) -> None:
+    def power_instance(self, instance_id: str, action: PowerAction, region_id: str | None = None) -> None:
+        # OCI 按 home region 走，region_id 忽略（接口与阿里云保持一致）。
         self.require(Capability.INSTANCES)
         mapping = {
             PowerAction.START: "start",

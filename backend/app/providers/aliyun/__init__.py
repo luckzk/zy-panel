@@ -198,9 +198,11 @@ class AliyunProvider(CloudProvider):
             page += 1
         return [self._to_instance(it) for it in items]
 
-    def get_instance(self, instance_id: str) -> CloudInstance:
+    def get_instance(self, instance_id: str, region_id: str | None = None) -> CloudInstance:
         self.require(Capability.INSTANCES)
-        region = self.credentials.get("region_id") or ""
+        # 实例详情必须查实例所在的地域：列表页可切换地域，详情不传地域时
+        # 若只用租户默认地域查，非默认地域的实例会返回空（3404 实例不存在）。
+        region = region_id or self.credentials.get("region_id") or ""
         resp = self._ecs("DescribeInstances", {
             "RegionId": region, "InstanceIds": f'["{instance_id}"]',
         }, region=region)
@@ -209,9 +211,10 @@ class AliyunProvider(CloudProvider):
             raise ProviderError(3404, f"实例不存在：{instance_id}", 404)
         return self._to_instance(batch[0])
 
-    def power_instance(self, instance_id: str, action: PowerAction) -> None:
+    def power_instance(self, instance_id: str, action: PowerAction, region_id: str | None = None) -> None:
         self.require(Capability.INSTANCES)
-        region = self.credentials.get("region_id") or ""
+        # 电源操作与详情同理：必须发到实例所在的地域，否则实例不存在。
+        region = region_id or self.credentials.get("region_id") or ""
         mapping = {
             PowerAction.START: "StartInstance",
             PowerAction.STOP: "StopInstance",
