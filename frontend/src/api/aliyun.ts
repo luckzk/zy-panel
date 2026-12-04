@@ -607,6 +607,365 @@ export async function setAliCdtThreshold(
   });
 }
 
+/* ---------------- CDT 单机保活 ---------------- */
+export interface AliKeepalive {
+  id: number;
+  tenant_id: number;
+  instance_id: string;
+  instance_name: string;
+  enabled: boolean;
+  start_time: string | null;
+  end_time: string | null;
+  start_day: number | null;
+  end_day: number | null;
+  /** 人话窗口摘要，如“每天 08:00–20:00 · 1–16 日”，没配窗口为空串 */
+  window_text: string;
+  in_window: boolean;
+  /** 实时实例状态（RUNNING/STOPPED/STARTING/…），实例已释放时为 null */
+  instance_status: string | null;
+  window_paused: boolean;
+  deferred_over_limit: boolean;
+  pending_recovery: boolean;
+  start_attempts: number;
+  last_status: string | null;
+  last_action: string | null;
+  last_action_at: string | null;
+  last_error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface AliKeepaliveInput {
+  tenant_id: number;
+  instance_id: string;
+  start_time?: string | null;
+  end_time?: string | null;
+  start_day?: number | null;
+  end_day?: number | null;
+  enabled?: boolean;
+}
+
+export async function listAliKeepalives(tenantId: number): Promise<AliKeepalive[]> {
+  const resp = await api.get('/api/v1/aliyun/keepalives', { params: { tenant_id: tenantId } });
+  return (resp.data as AliKeepalive[]) ?? [];
+}
+
+export async function createAliKeepalive(body: AliKeepaliveInput): Promise<{ id: number }> {
+  const resp = await api.post('/api/v1/aliyun/keepalives', body);
+  return resp.data as { id: number };
+}
+
+export async function updateAliKeepalive(
+  id: number,
+  body: AliKeepaliveInput,
+): Promise<void> {
+  await api.put(`/api/v1/aliyun/keepalives/${id}`, body);
+}
+
+export async function deleteAliKeepalive(id: number, tenantId: number): Promise<void> {
+  await api.delete(`/api/v1/aliyun/keepalives/${id}`, { params: { tenant_id: tenantId } });
+}
+
+/* ---------------- CDT 联合换班 ---------------- */
+export interface AliShiftMember {
+  id: number;
+  group_id: number;
+  instance_id: string;
+  instance_name: string;
+  /** hours 模式下每班工时（小时）；timetable 模式不用；monthly 模式不用 */
+  hours: number;
+  /** monthly 模式下每轮天数 */
+  days: number;
+  /** timetable 模式下上班时刻（HH:MM） */
+  start_time: string | null;
+  position: number;
+  enabled: boolean;
+  /** 实时实例状态（RUNNING/STOPPED/STARTING/…），实例已释放时为 null */
+  instance_status: string | null;
+  public_ip: string | null;
+  over_limit: boolean;
+}
+
+export interface AliShiftGroup {
+  id: number;
+  tenant_id: number;
+  name: string;
+  rotation_mode: 'hours' | 'timetable' | 'monthly';
+  rotation_mode_label: string;
+  anchor_at: number | null;
+  enabled: boolean;
+  breaker: boolean;
+  breaker_reason: string | null;
+  breaker_at: string | null;
+  member_count: number;
+  current_duty_instance_id: string | null;
+  current_duty_instance_name: string | null;
+  /** 当前班次开始时间戳（unix 秒），无成员时为 null */
+  current_slot: number | null;
+  /** 下一班开始时间戳（unix 秒），无成员时为 null */
+  next_switch_at: number | null;
+  open_run_phase: string | null;
+  open_run_slot: number | null;
+  members: AliShiftMember[];
+}
+
+export interface AliShiftGroupInput {
+  tenant_id: number;
+  name: string;
+  rotation_mode: 'hours' | 'timetable' | 'monthly';
+  anchor_at?: number | null;
+  enabled?: boolean;
+}
+
+export interface AliShiftMemberInput {
+  tenant_id: number;
+  instance_id: string;
+  hours?: number | null;
+  days?: number | null;
+  start_time?: string | null;
+  position?: number | null;
+  enabled?: boolean;
+}
+
+export interface AliShiftRun {
+  group_id: number;
+  /** 班次开始时间戳（unix 秒） */
+  slot: number;
+  scheduled_instance_id: string;
+  duty_instance_id: string;
+  phase: string;
+  failover: boolean;
+  failover_from: string;
+  failover_reason: string;
+  manual: boolean;
+  start_attempts: number;
+  started_at: number;
+  ended_at: number | null;
+  notes: string | null;
+}
+
+export async function listAliShiftGroups(tenantId: number): Promise<AliShiftGroup[]> {
+  const resp = await api.get('/api/v1/aliyun/shift-groups', { params: { tenant_id: tenantId } });
+  return (resp.data as AliShiftGroup[]) ?? [];
+}
+
+export async function createAliShiftGroup(body: AliShiftGroupInput): Promise<{ id: number }> {
+  const resp = await api.post('/api/v1/aliyun/shift-groups', body);
+  return resp.data as { id: number };
+}
+
+export async function updateAliShiftGroup(
+  id: number,
+  body: AliShiftGroupInput,
+): Promise<void> {
+  await api.put(`/api/v1/aliyun/shift-groups/${id}`, body);
+}
+
+export async function deleteAliShiftGroup(id: number, tenantId: number): Promise<void> {
+  await api.delete(`/api/v1/aliyun/shift-groups/${id}`, { params: { tenant_id: tenantId } });
+}
+
+export async function addAliShiftMember(
+  groupId: number,
+  body: AliShiftMemberInput,
+): Promise<{ id: number }> {
+  const resp = await api.post(`/api/v1/aliyun/shift-groups/${groupId}/members`, body);
+  return resp.data as { id: number };
+}
+
+export async function updateAliShiftMember(
+  groupId: number,
+  memberId: number,
+  body: AliShiftMemberInput,
+): Promise<void> {
+  await api.put(`/api/v1/aliyun/shift-groups/${groupId}/members/${memberId}`, body);
+}
+
+export async function deleteAliShiftMember(
+  groupId: number,
+  memberId: number,
+  tenantId: number,
+): Promise<void> {
+  await api.delete(`/api/v1/aliyun/shift-groups/${groupId}/members/${memberId}`, {
+    params: { tenant_id: tenantId },
+  });
+}
+
+export async function manualAliShift(
+  groupId: number,
+  tenantId: number,
+  targetInstanceId?: string | null,
+): Promise<{ target_instance_id: string; target_instance_name: string; note: string }> {
+  const resp = await api.post(`/api/v1/aliyun/shift-groups/${groupId}/manual-shift`, {
+    tenant_id: tenantId,
+    target_instance_id: targetInstanceId ?? null,
+  });
+  return resp.data as { target_instance_id: string; target_instance_name: string; note: string };
+}
+
+export async function resetAliShiftBreaker(groupId: number, tenantId: number): Promise<void> {
+  await api.post(`/api/v1/aliyun/shift-groups/${groupId}/reset-breaker`, null, {
+    params: { tenant_id: tenantId },
+  });
+}
+
+export async function listAliShiftRuns(groupId: number, tenantId: number): Promise<AliShiftRun[]> {
+  const resp = await api.get(`/api/v1/aliyun/shift-groups/${groupId}/runs`, {
+    params: { tenant_id: tenantId },
+  });
+  return (resp.data as AliShiftRun[]) ?? [];
+}
+
+/* ---------------- CDT 流量均衡 ---------------- */
+export interface AliBalanceMember {
+  id: number;
+  group_id: number;
+  /** 成员所属的阿里云账号（流量是账号级，组内一账号一台） */
+  tenant_id: number;
+  instance_id: string;
+  instance_name: string;
+  position: number;
+  enabled: boolean;
+  /** 实时实例状态（RUNNING/STOPPED/STARTING/…），实例已释放时为 null */
+  instance_status: string | null;
+  public_ip: string | null;
+  /** 当月已用流量（GB），读不到时为 null */
+  used_gb: number | null;
+  /** 流量来源：live 最新采样 / reused 沿用本月旧读数 / new_month_zero 本月暂无读数 */
+  used_source: string;
+  used_readable: boolean;
+  quota_gb: number;
+  threshold_gb: number;
+  over_limit: boolean;
+  is_running: boolean;
+}
+
+export interface AliBalanceGroup {
+  id: number;
+  tenant_id: number;
+  name: string;
+  eval_period_hours: number;
+  diff_threshold_gb: number;
+  /** 最短当班（分钟），固定 30 */
+  min_duty_minutes: number;
+  enabled: boolean;
+  /** idle 正常 / evaluating 评估中 / switching 切换中 / exhausted 耗尽 / disabled 已停用 */
+  phase: string;
+  exhausted: boolean;
+  exhausted_reason: string | null;
+  exhausted_at: string | null;
+  last_eval_slot: number | null;
+  /** 下次评估边界时间戳（unix 秒） */
+  next_eval_at: number;
+  running_instance_id: string | null;
+  running_instance_name: string | null;
+  running_since: number | null;
+  open_run_phase: string | null;
+  open_run_slot: number | null;
+  last_run_phase: string | null;
+  last_run_notes: string | null;
+  member_count: number;
+  members: AliBalanceMember[];
+}
+
+export interface AliBalanceGroupInput {
+  tenant_id: number;
+  name: string;
+  eval_period_hours: number;
+  diff_threshold_gb: number;
+  enabled?: boolean;
+}
+
+export interface AliBalanceMemberInput {
+  tenant_id: number;
+  instance_id: string;
+  position?: number | null;
+  enabled?: boolean;
+}
+
+export interface AliBalanceRun {
+  group_id: number;
+  /** 评估整点边界时间戳（unix 秒） */
+  slot: number;
+  running_instance_id: string;
+  target_instance_id: string;
+  phase: string;
+  start_attempts: number;
+  started_at: number;
+  ended_at: number | null;
+  notes: string | null;
+}
+
+export async function listAliBalanceGroups(tenantId: number): Promise<AliBalanceGroup[]> {
+  const resp = await api.get('/api/v1/aliyun/balance-groups', { params: { tenant_id: tenantId } });
+  return (resp.data as AliBalanceGroup[]) ?? [];
+}
+
+export async function createAliBalanceGroup(body: AliBalanceGroupInput): Promise<{ id: number }> {
+  const resp = await api.post('/api/v1/aliyun/balance-groups', body);
+  return resp.data as { id: number };
+}
+
+export async function updateAliBalanceGroup(
+  id: number,
+  body: AliBalanceGroupInput,
+): Promise<void> {
+  await api.put(`/api/v1/aliyun/balance-groups/${id}`, body);
+}
+
+export async function deleteAliBalanceGroup(id: number, tenantId: number): Promise<void> {
+  await api.delete(`/api/v1/aliyun/balance-groups/${id}`, { params: { tenant_id: tenantId } });
+}
+
+export async function addAliBalanceMember(
+  groupId: number,
+  body: AliBalanceMemberInput,
+): Promise<{ id: number }> {
+  const resp = await api.post(`/api/v1/aliyun/balance-groups/${groupId}/members`, body);
+  return resp.data as { id: number };
+}
+
+export async function updateAliBalanceMember(
+  groupId: number,
+  memberId: number,
+  body: AliBalanceMemberInput,
+): Promise<void> {
+  await api.put(`/api/v1/aliyun/balance-groups/${groupId}/members/${memberId}`, body);
+}
+
+export async function deleteAliBalanceMember(
+  groupId: number,
+  memberId: number,
+  tenantId: number,
+): Promise<void> {
+  await api.delete(`/api/v1/aliyun/balance-groups/${groupId}/members/${memberId}`, {
+    params: { tenant_id: tenantId },
+  });
+}
+
+export async function evaluateAliBalanceGroup(
+  groupId: number,
+  tenantId: number,
+): Promise<{ action: string }> {
+  const resp = await api.post(`/api/v1/aliyun/balance-groups/${groupId}/evaluate`, {
+    tenant_id: tenantId,
+  });
+  return resp.data as { action: string };
+}
+
+export async function resetAliBalanceExhausted(groupId: number, tenantId: number): Promise<void> {
+  await api.post(`/api/v1/aliyun/balance-groups/${groupId}/reset-exhausted`, null, {
+    params: { tenant_id: tenantId },
+  });
+}
+
+export async function listAliBalanceRuns(groupId: number, tenantId: number): Promise<AliBalanceRun[]> {
+  const resp = await api.get(`/api/v1/aliyun/balance-groups/${groupId}/runs`, {
+    params: { tenant_id: tenantId },
+  });
+  return (resp.data as AliBalanceRun[]) ?? [];
+}
+
 /* ---------------- 新建实例（按量付费） ---------------- */
 export interface AliInstanceCreateInput {
   region_id: string;

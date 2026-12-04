@@ -10,6 +10,9 @@ import Instances from '../pages/Instances';
 import InstanceDetail from '../pages/InstanceDetail';
 import SnatchTasks from '../pages/SnatchTasks';
 import AliyunSpot from '../pages/AliyunSpot';
+import AliyunKeepalive from '../pages/AliyunKeepalive';
+import AliyunShiftGroups from '../pages/AliyunShiftGroups';
+import AliyunBalanceGroups from '../pages/AliyunBalanceGroups';
 import AliyunImages from '../pages/AliyunImages';
 import AliyunVpc from '../pages/AliyunVpc';
 import AliyunOss from '../pages/AliyunOss';
@@ -59,6 +62,9 @@ export const router = createBrowserRouter([
       { path: 'instances/:id', element: <InstanceDetail /> },
       { path: 'snatch-tasks', element: <SnatchTasks /> },
       { path: 'spot-instances', element: <AliyunSpot /> },
+      { path: 'aliyun-keepalive', element: <AliyunKeepalive /> },
+      { path: 'aliyun-shift-groups', element: <AliyunShiftGroups /> },
+      { path: 'aliyun-balance-groups', element: <AliyunBalanceGroups /> },
       { path: 'aliyun-images', element: <AliyunImages /> },
       { path: 'aliyun-vpc', element: <AliyunVpc /> },
       { path: 'aliyun-oss', element: <AliyunOss /> },

@@ -173,6 +173,15 @@ def power_instance(instance_id: str, body: PowerAction, _user: models.User = Dep
                 if not allowed:
                     return err(3405, reason, status=403)
             provider.power_instance(instance_id, PAction(body.action))
+            if provider_id == "aliyun" and body.action == "start":
+                # 手动开机后强制核查 DDNS：读一次 Cloudflare 真实值，一致跳过 PUT。
+                # Best-effort：核查失败只记日志，不影响电源操作返回。实例刚开机、
+                # 公网 IP 尚未分配时核查会跳过（目标未运行），由 60 秒对账兜底。
+                try:
+                    from ..services.cdt_dns_service import force_verify_dns_for_instance
+                    force_verify_dns_for_instance(body.tenant_id, instance_id)
+                except Exception:
+                    log.warning("手动开机后 DDNS 核查异常 tenant_id=%s", body.tenant_id, exc_info=True)
             return ok({"instance_id": instance_id, "action": body.action})
         except ProviderError as exc:
             return err(exc.code, exc.message, status=exc.http_status)

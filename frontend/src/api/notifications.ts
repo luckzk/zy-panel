@@ -1,7 +1,7 @@
 import { api } from './client';
 
 /** 渠道类型 */
-export type NotificationType = 'telegram' | 'email';
+export type NotificationType = 'telegram' | 'email' | 'webhook';
 
 /** 后端通知渠道（config 已脱敏） */
 export interface NotificationChannel {

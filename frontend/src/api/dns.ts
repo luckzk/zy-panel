@@ -11,6 +11,15 @@ export interface DnsRecordDto {
   proxied: boolean;
   cf_record_id: string | null;
   note?: string;
+  /** ---- CDT DDNS 绑定（Batch 4）---- */
+  target_kind: '' | 'server' | 'group' | 'balance';
+  target_id: string;
+  tenant_id: number | null;
+  last_ip: string;
+  /** '' 从未同步 / synced 已同步 / skipped 已跳过 / failed 同步失败 / disabled 未启用 */
+  last_status: '' | 'synced' | 'skipped' | 'failed' | 'disabled';
+  last_at: string | null;
+  last_error: string | null;
 }
 
 export interface DnsRecordCreate {
@@ -63,6 +72,47 @@ export async function pullDnsRecords(zone_name: string): Promise<PullResult> {
 export async function getCloudflareStatus(): Promise<{ configured: boolean }> {
   const resp = await api.get('/api/v1/dns/settings/cloudflare');
   return resp.data as { configured: boolean };
+}
+
+/** DDNS 可绑定目标：指定租户的保活实例、换班组与均衡组 */
+export interface DnsBindTarget {
+  target_kind: 'server' | 'group' | 'balance';
+  target_id: string;
+  /** 保活实例字段 */
+  instance_name?: string;
+  status?: string;
+  public_ip?: string | null;
+  keepalive_enabled?: boolean;
+  /** 换班组字段 */
+  group_name?: string;
+  rotation_mode?: string;
+  rotation_mode_label?: string;
+  member_count?: number;
+  duty_instance_id?: string | null;
+  duty_instance_name?: string | null;
+  duty_status?: string | null;
+  duty_public_ip?: string | null;
+  /** 均衡组字段 */
+  eval_period_hours?: number;
+  diff_threshold_gb?: number;
+  running_instance_id?: string | null;
+  running_instance_name?: string | null;
+  running_status?: string | null;
+  running_public_ip?: string | null;
+}
+
+export async function getDnsBindTargets(tenantId: number): Promise<DnsBindTarget[]> {
+  const resp = await api.get('/api/v1/dns/bind-targets', { params: { tenant_id: tenantId } });
+  return (resp.data ?? []) as DnsBindTarget[];
+}
+
+/** 设置 / 解除绑定：target_kind 为 '' 时解除绑定 */
+export async function setDnsBinding(
+  id: number,
+  body: { target_kind: string; target_id: string; tenant_id: number | null },
+): Promise<DnsRecordDto> {
+  const resp = await api.post(`/api/v1/dns/records/${id}/binding`, body);
+  return resp.data as DnsRecordDto;
 }
 
 /** 保存 Token（加密存储） */
