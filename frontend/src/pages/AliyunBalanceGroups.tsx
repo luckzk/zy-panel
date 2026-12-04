@@ -3,7 +3,7 @@ import {
   Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tag, message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { listTenants, type TenantOption } from '../api/tenants';
+import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
 import { listInstances } from '../api/instances';
 import type { Instance } from '../types';
 import {
@@ -69,6 +69,9 @@ function fmtUsed(m: AliBalanceMember): string {
 export default function AliyunBalanceGroups() {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [tenantId, setTenantId] = useState<number>();
+  // 页面级地域：加成员弹窗的默认地域；已保存的成员按加组时存的地域执行
+  const [regions, setRegions] = useState<{ value: string; label: string }[]>([]);
+  const [regionId, setRegionId] = useState<string>();
   const [groups, setGroups] = useState<AliBalanceGroup[]>([]);
   const [loading, setLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -85,6 +88,9 @@ export default function AliyunBalanceGroups() {
   const [memberSaving, setMemberSaving] = useState(false);
   const [memberForm] = Form.useForm();
   const [memberTenantId, setMemberTenantId] = useState<number | undefined>(undefined);
+  // 成员弹窗内地域：只影响该成员账号下的实例下拉与加成员校验
+  const [memberRegions, setMemberRegions] = useState<{ value: string; label: string }[]>([]);
+  const [memberRegionId, setMemberRegionId] = useState<string>();
   const [memberInstances, setMemberInstances] = useState<Instance[]>([]);
   const [memberInstancesLoading, setMemberInstancesLoading] = useState(false);
 
@@ -108,6 +114,16 @@ export default function AliyunBalanceGroups() {
       setLoading(false);
     }
   }, []);
+
+  // 切租户时地域列表重拉、地域重置为新租户的存的地域
+  useEffect(() => {
+    if (tenantId === undefined) return;
+    listTenantRegions(tenantId)
+      .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id }))))
+      .catch(() => setRegions([]));
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (tenantId !== undefined) fetchRows(tenantId);
@@ -137,10 +153,10 @@ export default function AliyunBalanceGroups() {
     return () => clearInterval(timer);
   }, [tenantId, groups, fetchRows]);
 
-  const loadMemberInstances = useCallback(async (tid: number) => {
+  const loadMemberInstances = useCallback(async (tid: number, region?: string) => {
     setMemberInstancesLoading(true);
     try {
-      const res = await listInstances({ tenant_id: tid, page_size: 100 }, '');
+      const res = await listInstances({ tenant_id: tid, page_size: 100, region_id: region }, '');
       setMemberInstances(res.items);
     } catch {
       setMemberInstances([]);
@@ -148,6 +164,16 @@ export default function AliyunBalanceGroups() {
       setMemberInstancesLoading(false);
     }
   }, []);
+
+  /** 成员弹窗内地域列表：运行时拉取；切成员账号时重置为该账号的存的地域 */
+  const loadMemberRegions = useCallback(async (tid: number) => {
+    const rs = await listTenantRegions(tid).catch(() => []);
+    setMemberRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id })));
+    const t = tenants.find((x) => x.id === tid);
+    const def = t?.region || undefined;
+    setMemberRegionId(def);
+    return def;
+  }, [tenants]);
 
   const openCreateGroup = () => {
     if (tenantId === undefined) return;
@@ -234,7 +260,10 @@ export default function AliyunBalanceGroups() {
       tenant_id: tenantId, instance_id: null, position: selected.members.length, enabled: true,
     });
     setMemberTenantId(tenantId);
-    void loadMemberInstances(tenantId);
+    // 成员弹窗默认用页面级地域（用户刚在工具栏选的），而非成员账号存的地域
+    setMemberRegions(regions);
+    setMemberRegionId(regionId);
+    void loadMemberInstances(tenantId, regionId);
     setMemberModalOpen(true);
   };
 
@@ -247,14 +276,25 @@ export default function AliyunBalanceGroups() {
       position: m.position, enabled: m.enabled,
     });
     setMemberTenantId(m.tenant_id);
-    void loadMemberInstances(m.tenant_id);
+    void loadMemberRegions(m.tenant_id).then((def) => {
+      // 编辑不改实例/地域：显示该成员保存时的地域
+      setMemberRegionId(m.region_id ?? def);
+    });
+    void loadMemberInstances(m.tenant_id, m.region_id ?? undefined);
     setMemberModalOpen(true);
   };
 
-  const onMemberTenantChange = (tid: number) => {
+  const onMemberTenantChange = async (tid: number) => {
     setMemberTenantId(tid);
     memberForm.setFieldsValue({ instance_id: null });
-    void loadMemberInstances(tid);
+    const def = await loadMemberRegions(tid);
+    void loadMemberInstances(tid, def);
+  };
+
+  const onMemberRegionChange = (region: string) => {
+    setMemberRegionId(region);
+    memberForm.setFieldsValue({ instance_id: null });
+    if (memberTenantId !== undefined) void loadMemberInstances(memberTenantId, region);
   };
 
   const onMemberFinish = async (values: Record<string, unknown>) => {
@@ -275,6 +315,7 @@ export default function AliyunBalanceGroups() {
           instance_id: String(values.instance_id),
           position: (values.position as number | null) ?? null,
           enabled: values.enabled as boolean,
+          region_id: memberRegionId,
         });
         message.success('成员已加入均衡组');
       }
@@ -397,6 +438,7 @@ export default function AliyunBalanceGroups() {
         </div>
       ),
     },
+    { title: '地域', dataIndex: 'region_id', key: 'region', width: 130, render: (v: string | null) => v || '—' },
     {
       title: '启用', key: 'enabled', width: 80,
       render: (_, m) => <Switch checked={m.enabled} onChange={(v) => toggleMember(m, v)} />,
@@ -479,13 +521,27 @@ export default function AliyunBalanceGroups() {
         }
         extra={<Button type="primary" disabled={tenantId === undefined} onClick={openCreateGroup}>新建均衡组</Button>}
       >
-        <Select
-          style={{ width: 280, marginBottom: 16 }}
-          placeholder="选择阿里云租户"
-          value={tenantId}
-          onChange={setTenantId}
-          options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
-        />
+        <Space style={{ marginBottom: 8 }}>
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择阿里云租户"
+            value={tenantId}
+            onChange={setTenantId}
+            options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
+          />
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择地域"
+            value={regionId}
+            onChange={setRegionId}
+            options={regions}
+            showSearch
+            optionFilterProp="label"
+          />
+        </Space>
+        <div style={{ fontSize: 12, color: '#8c8c8c', marginBottom: 16 }}>
+          地域仅用于选择实例，加成员时按该地域校验实例；已保存的成员按加组时存的地域执行，不会被改写。
+        </div>
         <Table<AliBalanceGroup>
           rowKey="id" columns={groupColumns} dataSource={groups} loading={loading}
           scroll={{ x: 1150 }} pagination={{ showTotal: (t) => `共 ${t} 个均衡组` }}
@@ -571,6 +627,17 @@ export default function AliyunBalanceGroups() {
               disabled={editingMember !== null}
               onChange={onMemberTenantChange}
               options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
+            />
+          </Form.Item>
+          <Form.Item label="地域" tooltip="只影响该账号下的实例下拉；加成员时按此地域校验实例，保存后均衡按此地域执行">
+            <Select
+              placeholder="选择地域"
+              value={memberRegionId}
+              onChange={onMemberRegionChange}
+              disabled={editingMember !== null}
+              options={memberRegions}
+              showSearch
+              optionFilterProp="label"
             />
           </Form.Item>
           <Form.Item label="实例" name="instance_id" rules={[{ required: true, message: '请选择实例' }]}>

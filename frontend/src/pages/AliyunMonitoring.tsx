@@ -305,7 +305,7 @@ export default function AliyunMonitoring() {
             placeholder="选择阿里云租户"
             style={{ width: 220 }}
             value={tenantId}
-            onChange={(v) => { setTenantId(v); setRegionId(undefined); }}
+            onChange={(v) => { setTenantId(v); setRegionId(tenants.find((t) => t.id === v)?.region); }}
             options={tenants.map((t) => ({ label: `${t.name}（${t.region}）`, value: t.id }))}
           />
           <Select

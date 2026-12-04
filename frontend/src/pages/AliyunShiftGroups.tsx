@@ -4,7 +4,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { listTenants, type TenantOption } from '../api/tenants';
+import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
 import { listInstances } from '../api/instances';
 import type { Instance } from '../types';
 import {
@@ -56,6 +56,9 @@ function fmtSlot(ts: number): string {
 export default function AliyunShiftGroups() {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [tenantId, setTenantId] = useState<number>();
+  // 页面级地域：只影响实例下拉可选范围与加成员校验；已保存的成员按加组时存的地域执行
+  const [regions, setRegions] = useState<{ value: string; label: string }[]>([]);
+  const [regionId, setRegionId] = useState<string>();
   const [groups, setGroups] = useState<AliShiftGroup[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
   const [loading, setLoading] = useState(false);
@@ -88,12 +91,12 @@ export default function AliyunShiftGroups() {
     }).catch(() => setTenants([]));
   }, []);
 
-  const fetchRows = useCallback(async (tid: number) => {
+  const fetchRows = useCallback(async (tid: number, region?: string) => {
     setLoading(true);
     try {
       const [list, inst] = await Promise.all([
         listAliShiftGroups(tid),
-        listInstances({ tenant_id: tid, page_size: 100 }, '').catch(() => ({ items: [], total: 0 })),
+        listInstances({ tenant_id: tid, page_size: 100, region_id: region }, '').catch(() => ({ items: [], total: 0 })),
       ]);
       setGroups(list);
       setInstances(inst.items);
@@ -104,9 +107,19 @@ export default function AliyunShiftGroups() {
     }
   }, []);
 
+  // 切租户时地域列表重拉、地域重置为新租户的存的地域，实例下拉按新地域重查
   useEffect(() => {
-    if (tenantId !== undefined) fetchRows(tenantId);
-  }, [tenantId, fetchRows]);
+    if (tenantId === undefined) return;
+    listTenantRegions(tenantId)
+      .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id }))))
+      .catch(() => setRegions([]));
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (tenantId !== undefined) fetchRows(tenantId, regionId);
+  }, [tenantId, regionId, fetchRows]);
 
   const fetchRuns = useCallback(async (groupId: number, tid: number) => {
     setRunsLoading(true);
@@ -128,9 +141,9 @@ export default function AliyunShiftGroups() {
   useEffect(() => {
     if (tenantId === undefined) return;
     if (!groups.some((g) => g.enabled)) return;
-    const timer = setInterval(() => fetchRows(tenantId), 30000);
+    const timer = setInterval(() => fetchRows(tenantId, regionId), 30000);
     return () => clearInterval(timer);
-  }, [tenantId, groups, fetchRows]);
+  }, [tenantId, regionId, groups, fetchRows]);
 
   const openCreateGroup = () => {
     if (tenantId === undefined) return;
@@ -177,7 +190,7 @@ export default function AliyunShiftGroups() {
         message.success('换班组已创建，先加成员再开始轮换');
       }
       setGroupModalOpen(false);
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } finally {
       setGroupSaving(false);
     }
@@ -188,14 +201,14 @@ export default function AliyunShiftGroups() {
     await deleteAliShiftGroup(g.id, tenantId);
     if (selectedId === g.id) setSelectedId(null);
     message.success('换班组已删除，成员与班次记录一并删除，实例本身不受影响');
-    fetchRows(tenantId);
+    fetchRows(tenantId, regionId);
   };
 
   const doResetBreaker = async (g: AliShiftGroup) => {
     if (tenantId === undefined) return;
     await resetAliShiftBreaker(g.id, tenantId);
     message.success('熔断已重置，下轮恢复换班');
-    fetchRows(tenantId);
+    fetchRows(tenantId, regionId);
   };
 
   const openManual = (g: AliShiftGroup) => {
@@ -215,7 +228,7 @@ export default function AliyunShiftGroups() {
       );
       message.success(res.note || '已触发手动换班');
       setManualModalOpen(false);
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } finally {
       setManualSaving(false);
     }
@@ -268,11 +281,12 @@ export default function AliyunShiftGroups() {
           start_time: startTime,
           position: (values.position as number | null) ?? null,
           enabled: values.enabled as boolean,
+          region_id: regionId,
         });
         message.success('成员已加入换班组');
       }
       setMemberModalOpen(false);
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } finally {
       setMemberSaving(false);
     }
@@ -282,7 +296,7 @@ export default function AliyunShiftGroups() {
     if (!selected || tenantId === undefined) return;
     await deleteAliShiftMember(selected.id, m.id, tenantId);
     message.success('成员已移出换班组，实例本身不受影响');
-    fetchRows(tenantId);
+    fetchRows(tenantId, regionId);
   };
 
   const toggleMember = async (m: AliShiftMember, enabled: boolean) => {
@@ -295,7 +309,7 @@ export default function AliyunShiftGroups() {
         position: m.position, enabled,
       });
       message.success(enabled ? '成员已启用' : '成员已停用（退出轮换）');
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } catch {
       /* 失败已由拦截器提示 */
     }
@@ -312,7 +326,7 @@ export default function AliyunShiftGroups() {
         enabled,
       });
       message.success(enabled ? '换班组已启用' : '换班组已停用');
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } catch {
       /* 失败已由拦截器提示 */
     }
@@ -390,6 +404,7 @@ export default function AliyunShiftGroups() {
         </div>
       ),
     },
+    { title: '地域', dataIndex: 'region_id', key: 'region', width: 130, render: (v: string | null) => v || '—' },
     {
       title: '启用', key: 'enabled', width: 80,
       render: (_, m) => <Switch checked={m.enabled} onChange={(v) => toggleMember(m, v)} />,
@@ -471,13 +486,27 @@ export default function AliyunShiftGroups() {
         }
         extra={<Button type="primary" disabled={tenantId === undefined} onClick={openCreateGroup}>新建换班组</Button>}
       >
-        <Select
-          style={{ width: 280, marginBottom: 16 }}
-          placeholder="选择阿里云租户"
-          value={tenantId}
-          onChange={setTenantId}
-          options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
-        />
+        <Space style={{ marginBottom: 8 }}>
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择阿里云租户"
+            value={tenantId}
+            onChange={setTenantId}
+            options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
+          />
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择地域"
+            value={regionId}
+            onChange={setRegionId}
+            options={regions}
+            showSearch
+            optionFilterProp="label"
+          />
+        </Space>
+        <div style={{ fontSize: 12, color: '#8c8c8c', marginBottom: 16 }}>
+          地域仅用于选择实例，加成员时按该地域校验实例；已保存的成员按加组时存的地域执行，不会被改写。
+        </div>
         <Table<AliShiftGroup>
           rowKey="id" columns={groupColumns} dataSource={groups} loading={loading}
           scroll={{ x: 1100 }} pagination={{ showTotal: (t) => `共 ${t} 个换班组` }}

@@ -220,7 +220,7 @@ export default function AliyunRds() {
               value={tenantId}
               onChange={(v) => {
                 setTenantId(v);
-                setRegionId(undefined);
+                setRegionId(tenants.find((t) => t.id === v)?.region);
               }}
               options={tenants.map((t) => ({ value: t.id, label: t.name }))}
             />

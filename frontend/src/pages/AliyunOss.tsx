@@ -53,6 +53,8 @@ export default function AliyunOss() {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [tenantId, setTenantId] = useState<number>();
   const [regions, setRegions] = useState<{ value: string; label: string }[]>([]);
+  // 页面级地域：按 Bucket 所在地域过滤列表（ListBuckets 是全局的，无地域参数）
+  const [regionId, setRegionId] = useState<string>();
   const [buckets, setBuckets] = useState<AliOssBucket[]>([]);
   const [bucketName, setBucketName] = useState<string>();
   const [prefix, setPrefix] = useState(''); // 当前目录前缀，结尾带 /
@@ -77,13 +79,15 @@ export default function AliyunOss() {
       .finally(() => setTenantsLoaded(true));
   }, []);
 
-  // 地域列表：运行时拉取（新建 Bucket 时选地域）
+  // 地域列表：运行时拉取（新建 Bucket 时选地域）；切租户时重置为新租户的存的地域
   useEffect(() => {
     if (tenantId === undefined) return;
     listTenantRegions(tenantId)
       .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: `${r.name}（${r.id}）` }))))
       .catch(() => setRegions([]));
-  }, [tenantId]);
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fetchBuckets = useCallback(async (tid: number) => {
     setBucketsLoading(true);
@@ -117,6 +121,20 @@ export default function AliyunOss() {
       fetchBuckets(tenantId);
     }
   }, [tenantId, fetchBuckets]);
+
+  /** 当前地域可见的 Bucket（location 为空的保留，避免误藏） */
+  const visibleBuckets = useMemo(
+    () => (regionId ? buckets.filter((b) => !b.location || b.location === regionId) : buckets),
+    [buckets, regionId],
+  );
+
+  // 切地域后当前选中的 Bucket 若不在该地域，自动切到该地域第一个
+  useEffect(() => {
+    if (bucketName && !visibleBuckets.some((b) => b.name === bucketName)) {
+      setBucketName(visibleBuckets[0]?.name);
+      setPrefix('');
+    }
+  }, [regionId, visibleBuckets]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (tenantId !== undefined && bucketName) fetchObjects(tenantId, bucketName, prefix);
@@ -263,6 +281,15 @@ export default function AliyunOss() {
           onChange={setTenantId}
           options={tenants.map((t) => ({ value: t.id, label: t.name }))}
         />
+        <Select
+          style={{ width: 280 }}
+          placeholder="选择地域"
+          value={regionId}
+          onChange={setRegionId}
+          options={regions}
+          showSearch
+          optionFilterProp="label"
+        />
       </Space>
       <Row gutter={16}>
         <Col xs={24} md={8} lg={7}>
@@ -270,16 +297,19 @@ export default function AliyunOss() {
             title="Bucket"
             loading={bucketsLoading}
             extra={
-              <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => setBucketOpen(true)}>
+              <Button
+                type="primary" size="small" icon={<PlusOutlined />}
+                onClick={() => { setBucketRegion(regionId); setBucketOpen(true); }}
+              >
                 新建 Bucket
               </Button>
             }
           >
-            {buckets.length === 0 && !bucketsLoading ? (
-              <Empty description="暂无 Bucket，点击右上角新建" />
+            {visibleBuckets.length === 0 && !bucketsLoading ? (
+              <Empty description={regionId ? '该地域下暂无 Bucket' : '暂无 Bucket，点击右上角新建'} />
             ) : (
               <List
-                dataSource={buckets}
+                dataSource={visibleBuckets}
                 renderItem={(b) => (
                   <List.Item
                     style={{
