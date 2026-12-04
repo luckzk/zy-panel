@@ -284,6 +284,7 @@ def instance_metrics(
 @router.get("/images", summary="自定义镜像列表")
 def list_images(
     tenant_id: int = Query(description="租户 ID（必填）"),
+    region_id: str | None = Query(default=None, description="地域，不填用租户默认"),
     _user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -291,7 +292,7 @@ def list_images(
     if e:
         return e
     try:
-        return ok(p.list_images())
+        return ok(p.list_images(region_id))
     except ProviderError as exc:
         return _handle(exc)
     except Exception as exc:
@@ -325,6 +326,7 @@ class ImageCreateIn(BaseModel):
     snapshot_id: str | None = None
     name: str = ""
     description: str = ""
+    region_id: str | None = None  # 镜像所在地域，不填用租户默认
 
 
 @router.post("/images", summary="创建自定义镜像（从实例或快照）")
@@ -337,7 +339,8 @@ def create_image(
     if e:
         return e
     try:
-        r = p.create_image(body.instance_id, body.snapshot_id, body.name, body.description)
+        r = p.create_image(body.instance_id, body.snapshot_id, body.name, body.description,
+                           region_id=body.region_id)
         write_log(db, user.id, "aliyun.image_create", f"创建镜像 {r.get('image_id')}（{body.name}）")
         return ok(r)
     except ProviderError as exc:
@@ -351,6 +354,7 @@ def create_image(
 def delete_image(
     image_id: str,
     tenant_id: int = Query(description="租户 ID（必填）"),
+    region_id: str | None = Query(default=None, description="地域，不填用租户默认"),
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -358,7 +362,7 @@ def delete_image(
     if e:
         return e
     try:
-        p.delete_image(image_id)
+        p.delete_image(image_id, region_id)
         write_log(db, user.id, "aliyun.image_delete", f"删除镜像 {image_id}")
         return ok({"image_id": image_id})
     except ProviderError as exc:
@@ -519,15 +523,19 @@ class SpotTaskIn(BaseModel):
 @router.get("/spot-tasks", summary="抢占式任务列表")
 def list_spot_tasks(
     tenant_id: int = Query(description="租户 ID（必填）"),
+    region_id: str | None = Query(default=None, description="地域过滤，不填列全部"),
     _user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     p, e = _get_aliyun(db, tenant_id)
     if e:
         return e
-    tasks = db.query(models.AliyunSpotTask).filter(
+    q = db.query(models.AliyunSpotTask).filter(
         models.AliyunSpotTask.tenant_id == tenant_id
-    ).order_by(models.AliyunSpotTask.id.desc()).all()
+    )
+    if region_id:
+        q = q.filter(models.AliyunSpotTask.region_id == region_id)
+    tasks = q.order_by(models.AliyunSpotTask.id.desc()).all()
     return ok([_spot_to_out(t) for t in tasks])
 
 
@@ -1439,6 +1447,7 @@ class KeepaliveIn(BaseModel):
     start_day: int | None = None  # 每月几号开始；不填 = 不限日期
     end_day: int | None = None  # 每月几号结束；不填 = 不限日期
     enabled: bool | None = None
+    region_id: str | None = None  # 实例所在地域，不填用租户默认；创建后保活按此地域执行
 
 
 @router.get("/keepalives", summary="CDT 单机保活列表（含实时状态，只读）")
@@ -1489,7 +1498,8 @@ def create_keepalive(body: KeepaliveIn, _user: models.User = Depends(get_current
         return err(3002, "该实例已被换班组/均衡组接管，不能同时加入单机保活", status=400)
     try:
         provider = get_provider(tenant)
-        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+        # 实例存在校验必须在实例所在的地域查，否则非默认地域的实例会被误判不存在。
+        inst = provider.get_instance(body.instance_id, region_id=body.region_id)
     except ProviderError as exc:
         return err(exc.code, exc.message, status=exc.http_status)
     row = models.Keepalive(
@@ -1497,6 +1507,7 @@ def create_keepalive(body: KeepaliveIn, _user: models.User = Depends(get_current
         instance_name=inst.name, enabled=True if body.enabled is None else body.enabled,
         start_time=body.start_time or None, end_time=body.end_time or None,
         start_day=body.start_day, end_day=body.end_day,
+        region_id=body.region_id or tenant.region or None,
     )
     db.add(row)
     db.commit()
@@ -1568,6 +1579,7 @@ class ShiftMemberIn(BaseModel):
     start_time: str | None = None
     position: int | None = None
     enabled: bool | None = None
+    region_id: str | None = None  # 实例所在地域，不填用租户默认；加组后换班按此地域执行
 
 
 class ManualShiftIn(BaseModel):
@@ -1762,7 +1774,8 @@ def add_shift_member(group_id: int, body: ShiftMemberIn,
             return err(3002, f"上班时刻 {body.start_time} 已被组内另一成员占用", status=400)
     try:
         provider = get_provider(tenant)
-        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+        # 实例存在校验必须在实例所在的地域查，否则非默认地域的实例会被误判不存在。
+        inst = provider.get_instance(body.instance_id, region_id=body.region_id)
     except ProviderError as exc:
         return err(exc.code, exc.message, status=exc.http_status)
     max_pos = (
@@ -1778,6 +1791,7 @@ def add_shift_member(group_id: int, body: ShiftMemberIn,
         start_time=body.start_time or None,
         position=body.position if body.position is not None else (max_pos[0] + 1 if max_pos else 0),
         enabled=True if body.enabled is None else body.enabled,
+        region_id=body.region_id or tenant.region or None,
     )
     db.add(member)
     db.commit()
@@ -1921,6 +1935,7 @@ class BalanceMemberIn(BaseModel):
     instance_id: str
     position: int | None = None
     enabled: bool | None = None
+    region_id: str | None = None  # 实例所在地域，不填用成员租户默认地域；加组后均衡按此地域执行
 
 
 @router.get("/balance-groups", summary="CDT 流量均衡组列表（含实时状态，只读）")
@@ -2059,7 +2074,8 @@ def add_balance_member(group_id: int, body: BalanceMemberIn,
         return err(3002, account_err, status=400)
     try:
         provider = get_provider(tenant)
-        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+        # 实例存在校验必须在实例所在的地域查，否则非默认地域的实例会被误判不存在。
+        inst = provider.get_instance(body.instance_id, region_id=body.region_id)
     except ProviderError as exc:
         return err(exc.code, exc.message, status=exc.http_status)
     max_pos = (
@@ -2073,6 +2089,7 @@ def add_balance_member(group_id: int, body: BalanceMemberIn,
         instance_name=inst.name,
         position=body.position if body.position is not None else (max_pos[0] + 1 if max_pos else 0),
         enabled=True if body.enabled is None else body.enabled,
+        region_id=body.region_id or tenant.region or None,
     )
     db.add(member)
     db.commit()
