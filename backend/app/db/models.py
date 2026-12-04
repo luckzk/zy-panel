@@ -386,6 +386,7 @@ class ShiftMember(Base):
     group_id: Mapped[int] = mapped_column(ForeignKey("shift_groups.id", ondelete="CASCADE"), index=True)
     instance_id: Mapped[str] = mapped_column(String(255), index=True)
     instance_name: Mapped[str] = mapped_column(String(255), default="")
+    region_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 实例所在地域（建成员时所选地域，换班引擎按此地域查/操作实例）
     hours: Mapped[float] = mapped_column(Float, default=12.0)
     days: Mapped[int] = mapped_column(Integer, default=10)
     start_time: Mapped[str | None] = mapped_column(String(5), nullable=True)  # HH:MM
@@ -491,6 +492,7 @@ class BalanceMember(Base):
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
     instance_id: Mapped[str] = mapped_column(String(255), index=True)
     instance_name: Mapped[str] = mapped_column(String(255), default="")
+    region_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 实例所在地域（加成员时所选地域，均衡引擎按此地域查/操作实例）
     position: Mapped[int] = mapped_column(Integer, default=0)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -547,6 +549,7 @@ class Keepalive(Base):
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
     instance_id: Mapped[str] = mapped_column(String(255), index=True)
     instance_name: Mapped[str] = mapped_column(String(255), default="")
+    region_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 实例所在地域（创建时所选地域，保活巡检按此地域查/操作实例）
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     start_time: Mapped[str | None] = mapped_column(String(5), nullable=True)  # HH:MM
     end_time: Mapped[str | None] = mapped_column(String(5), nullable=True)  # HH:MM

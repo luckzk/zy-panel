@@ -89,6 +89,15 @@ _MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("last_error", "VARCHAR(512)"),
         ("last_failed_at", "DATETIME"),
     ],
+    "keepalives": [
+        ("region_id", "VARCHAR(64)"),
+    ],
+    "shift_members": [
+        ("region_id", "VARCHAR(64)"),
+    ],
+    "balance_members": [
+        ("region_id", "VARCHAR(64)"),
+    ],
 }
 
 

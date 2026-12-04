@@ -182,6 +182,7 @@ def _row_dict(row: models.Keepalive, instance_status: str | None, in_window: boo
         "tenant_id": row.tenant_id,
         "instance_id": row.instance_id,
         "instance_name": row.instance_name,
+        "region_id": row.region_id,
         "enabled": bool(row.enabled),
         "start_time": row.start_time,
         "end_time": row.end_time,
@@ -203,6 +204,26 @@ def _row_dict(row: models.Keepalive, instance_status: str | None, in_window: boo
     }
 
 
+def _list_instances_by_regions(provider, regions) -> dict:
+    """按行涉及的地域分别拉实例列表后合并（行可能在非默认地域）。
+
+    regions 含 None 时走租户默认地域；个别地域拉取失败只记日志、用其余地域
+    的结果继续；全部地域都失败时抛 ProviderError（调用方按整轮跳过处理）。
+    """
+    out: dict = {}
+    errors: list[str] = []
+    for region in dict.fromkeys(regions):
+        try:
+            for inst in provider.list_instances(region_id=region):
+                out.setdefault(inst.id, inst)
+        except ProviderError as exc:
+            errors.append(str(exc.message))
+            log.warning("CDT 保活：实例列表查询失败 region=%s: %s", region, exc.message)
+    if not out and errors:
+        raise ProviderError(3104, f"实例列表查询失败：{errors[0]}", 502)
+    return out
+
+
 def keepalive_status(db: Session, tenant: models.Tenant) -> list[dict]:
     """保活状态总览（给 GET 接口用）：每行配实时实例状态 + 窗口判定。
 
@@ -222,7 +243,8 @@ def keepalive_status(db: Session, tenant: models.Tenant) -> list[dict]:
         .filter(models.CdtProtection.tenant_id == tenant.id).all()
     }
     try:
-        instances = {inst.id: inst for inst in provider.list_instances()}
+        instances = _list_instances_by_regions(
+            provider, [None, *[r.region_id for r in rows if r.region_id]])
     except ProviderError:
         instances = {}
     out = []
@@ -265,7 +287,7 @@ def _run_one(db: Session, tenant: models.Tenant, provider, row: models.Keepalive
     if not in_window:
         if status not in _STOPPED_STATES and status not in _INTERMEDIATE:
             try:
-                mode = provider.stop_instance_with_fallback(row.instance_id)
+                mode = provider.stop_instance_with_fallback(row.instance_id, region_id=row.region_id)
             except ProviderError as exc:
                 row.last_error = f"窗口外停机失败：{exc.message}"[:300]
                 log.warning("CDT 保活窗口外停机失败 tenant_id=%s instance=%s: %s",
@@ -327,7 +349,7 @@ def _run_one(db: Session, tenant: models.Tenant, provider, row: models.Keepalive
             row.last_error = reason[:300]
             return "deferred_over_limit"
         try:
-            provider.power_instance(row.instance_id, PowerAction.START)
+            provider.power_instance(row.instance_id, PowerAction.START, region_id=row.region_id)
         except ProviderError as exc:
             row.last_error = f"开机失败：{exc.message}"[:300]
             log.warning("CDT 保活拉起失败 tenant_id=%s instance=%s: %s",
@@ -384,7 +406,8 @@ def run_keepalive_for_tenant(tenant_id: int) -> dict:
         if not rows:
             return {"tenant_id": tenant_id, "checked": 0}
         try:
-            instances = {inst.id: inst for inst in provider.list_instances()}
+            instances = _list_instances_by_regions(
+                provider, [None, *[r.region_id for r in rows if r.region_id]])
         except ProviderError as exc:
             log.warning("CDT 保活：实例列表查询失败 tenant_id=%s: %s", tenant_id, exc.message)
             return {"tenant_id": tenant_id, "skipped": exc.message}

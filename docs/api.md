@@ -1,7 +1,8 @@
 # 接口文档（API 参考）
 
-> 统计时间：2026-12-04；后端 `0.4.27`；共 **272** 个 HTTP 接口 + 3 个 WebSocket 通道。
+> 统计时间：2026-12-04；后端 `0.4.29`；共 **272** 个 HTTP 接口 + 3 个 WebSocket 通道。
 > 本文档按后端路由代码生成，实时交互式文档见运行中的面板 `http://localhost:8818/docs`（Swagger，以代码为准）。
+> 2026-12-04：阿里云九页加地域选择器——镜像列表/创建/删除、抢占式任务列表新增可选 `region_id`（不填用租户默认地域）；保活新建、换班/均衡加成员新增可选 `region_id`（在该地域校验实例并存入行，巡检/换班/均衡/DNS 按行地域执行）。
 
 ## 通用约定
 
@@ -328,14 +329,14 @@
 | POST | /api/v1/aliyun/eips/unbind | EIP 解绑实例 |
 | DELETE | /api/v1/aliyun/eips/{allocation_id} | 释放 EIP |
 | GET | /api/v1/aliyun/instances/{instance_id}/metrics | 实例监控指标（CMS） |
-| GET | /api/v1/aliyun/images | 自定义镜像列表 |
+| GET | /api/v1/aliyun/images | 自定义镜像列表（可选 `region_id`，不填用租户默认地域） |
 | GET | /api/v1/aliyun/images/public | 公共镜像列表（创建实例/抢占式任务用） |
-| POST | /api/v1/aliyun/images | 创建自定义镜像（从实例或快照） |
-| DELETE | /api/v1/aliyun/images/{image_id} | 删除自定义镜像 |
+| POST | /api/v1/aliyun/images | 创建自定义镜像（从实例或快照，可选 `region_id`） |
+| DELETE | /api/v1/aliyun/images/{image_id} | 删除自定义镜像（可选 `region_id`） |
 | GET | /api/v1/aliyun/billing/summary | 费用概览（余额 + 当月账单） |
 | GET | /api/v1/aliyun/overview | 租户总览（余额 + 当月账单 + 默认地域资源数，只读） |
 | GET | /api/v1/aliyun/instance-types | 实例规格列表 |
-| GET | /api/v1/aliyun/spot-tasks | 抢占式任务列表 |
+| GET | /api/v1/aliyun/spot-tasks | 抢占式任务列表（可选 `region_id` 过滤） |
 | POST | /api/v1/aliyun/spot-tasks | 创建抢占式任务 |
 | POST | /api/v1/aliyun/spot-tasks/{task_id}/start | 启动抢占式任务 |
 | POST | /api/v1/aliyun/spot-tasks/{task_id}/pause | 暂停抢占式任务 |
@@ -374,14 +375,14 @@
 | GET | /api/v1/aliyun/cdt-protection | CDT 流量保护状态（每实例阈值 + 超限标记，只读） |
 | POST | /api/v1/aliyun/cdt-protection/threshold | 设置实例 CDT 流量保护阈值 |
 | GET | /api/v1/aliyun/keepalives | CDT 单机保活列表（含实时状态，只读） |
-| POST | /api/v1/aliyun/keepalives | 新建 CDT 单机保活 |
+| POST | /api/v1/aliyun/keepalives | 新建 CDT 单机保活（可选 `region_id`，在该地域校验实例并存入行） |
 | PUT | /api/v1/aliyun/keepalives/{keepalive_id} | 更新 CDT 单机保活（窗口/启用开关） |
 | DELETE | /api/v1/aliyun/keepalives/{keepalive_id} | 删除 CDT 单机保活 |
 | GET | /api/v1/aliyun/shift-groups | CDT 联合换班组列表（含实时状态，只读） |
 | POST | /api/v1/aliyun/shift-groups | 新建 CDT 联合换班组 |
 | PUT | /api/v1/aliyun/shift-groups/{group_id} | 更新 CDT 联合换班组（名称/模式/启用开关） |
 | DELETE | /api/v1/aliyun/shift-groups/{group_id} | 删除 CDT 联合换班组（成员与班次记录一并删除） |
-| POST | /api/v1/aliyun/shift-groups/{group_id}/members | 向换班组添加成员 |
+| POST | /api/v1/aliyun/shift-groups/{group_id}/members | 向换班组添加成员（可选 `region_id`，在该地域校验实例并存入行） |
 | PUT | /api/v1/aliyun/shift-groups/{group_id}/members/{member_id} | 更新换班组成员（排班凭据/顺序/启用开关） |
 | DELETE | /api/v1/aliyun/shift-groups/{group_id}/members/{member_id} | 从换班组移除成员 |
 | POST | /api/v1/aliyun/shift-groups/{group_id}/manual-shift | 手动换班：立即换到下一台或指定成员 |
@@ -391,7 +392,7 @@
 | POST | /api/v1/aliyun/balance-groups | 新建 CDT 流量均衡组 |
 | PUT | /api/v1/aliyun/balance-groups/{group_id} | 更新 CDT 流量均衡组（名称/评估周期/差值阈值/启用开关） |
 | DELETE | /api/v1/aliyun/balance-groups/{group_id} | 删除 CDT 流量均衡组（成员与评估记录一并删除） |
-| POST | /api/v1/aliyun/balance-groups/{group_id}/members | 向均衡组添加成员 |
+| POST | /api/v1/aliyun/balance-groups/{group_id}/members | 向均衡组添加成员（可选 `region_id`，在该地域校验实例并存入行） |
 | PUT | /api/v1/aliyun/balance-groups/{group_id}/members/{member_id} | 更新均衡组成员（顺序/启用开关） |
 | DELETE | /api/v1/aliyun/balance-groups/{group_id}/members/{member_id} | 从均衡组移除成员 |
 | POST | /api/v1/aliyun/balance-groups/{group_id}/evaluate | 手动立即评估：越过整点边界强制评估一次 |
