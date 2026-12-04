@@ -328,7 +328,7 @@
 | POST | /api/v1/aliyun/eips/bind | EIP 绑定实例 |
 | POST | /api/v1/aliyun/eips/unbind | EIP 解绑实例 |
 | DELETE | /api/v1/aliyun/eips/{allocation_id} | 释放 EIP |
-| GET | /api/v1/aliyun/instances/{instance_id}/metrics | 实例监控指标（CMS） |
+| GET | /api/v1/aliyun/instances/{instance_id}/metrics | 实例监控指标（CMS；支持 region_id，不传用租户默认地域） |
 | GET | /api/v1/aliyun/images | 自定义镜像列表（可选 `region_id`，不填用租户默认地域） |
 | GET | /api/v1/aliyun/images/public | 公共镜像列表（创建实例/抢占式任务用） |
 | POST | /api/v1/aliyun/images | 创建自定义镜像（从实例或快照，可选 `region_id`） |

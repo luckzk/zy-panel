@@ -159,8 +159,18 @@ class AliyunProvider(CloudProvider):
         priv_ips = priv_nets.get("IpAddress") or []
         # 新版返回里也可能直接有字段
         pub = (pub_ips[0] if pub_ips else None) or it.get("EipAddress", {}).get("IpAddress")
-        priv = (priv_ips[0] if priv_ips else None) or it.get("VpcAttributes", {}).get("PrivateIpAddress")
         vpc = it.get("VpcAttributes") or {}
+        # 私网 IP：经典网络走 InnerIpAddress；VPC 实例走 VpcAttributes，
+        # 其 PrivateIpAddress 是 {"IpAddress": [...]} 字典（不是字符串），
+        # 直接取会把整个字典塞进 private_ip，前端 str() 判非字符串显示 '-'。
+        vpc_priv = vpc.get("PrivateIpAddress")
+        if isinstance(vpc_priv, dict):
+            vpc_priv = (vpc_priv.get("IpAddress") or [None])[0]
+        elif isinstance(vpc_priv, list):
+            vpc_priv = vpc_priv[0] if vpc_priv else None
+            if isinstance(vpc_priv, dict):
+                vpc_priv = (vpc_priv.get("IpAddress") or [None])[0]
+        priv = (priv_ips[0] if priv_ips else None) or vpc_priv
         sys_disk = it.get("SystemDisk") or {}
         disk_size = sys_disk.get("Size")
         return CloudInstance(
@@ -789,11 +799,11 @@ class AliyunProvider(CloudProvider):
         self._ecs("ReleaseEipAddress", {"RegionId": region, "AllocationId": allocation_id}, region=region)
 
     # ---------------- 监控（CMS，对标监视 Tab） ----------------
-    def get_instance_metrics(self, instance_id: str, hours: int = 6) -> list[dict]:
+    def get_instance_metrics(self, instance_id: str, hours: int = 6, region_id: str | None = None) -> list[dict]:
         """CMS DescribeMetricList：CPU/内存/内外网带宽。"""
         from datetime import datetime, timedelta, timezone
         self.require(Capability.MONITORING)
-        region = self.credentials.get("region_id") or ""
+        region = region_id or self.credentials.get("region_id") or ""
         client, _ = self._client(region)
         end = datetime.now(timezone.utc)
         start = end - timedelta(hours=max(1, min(hours, 72)))
