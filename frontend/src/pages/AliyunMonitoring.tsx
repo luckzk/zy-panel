@@ -88,11 +88,12 @@ export default function AliyunMonitoring() {
   }, [fetchData]);
 
   // CDT 流量（定时采样最新值，与 CMS 曲线独立加载，失败不挡主视图）
+  // 流量包按地域分池（中国内地 20GB / 非中国内地 200GB），切地域要重拉。
   const fetchCdt = useCallback(async () => {
     if (!tenantId) return;
     setCdtLoading(true);
     try {
-      setCdt(await getAliCdtTraffic(tenantId));
+      setCdt(await getAliCdtTraffic(tenantId, regionId));
       setCdtError('');
     } catch {
       setCdt(null);
@@ -100,18 +101,19 @@ export default function AliyunMonitoring() {
     } finally {
       setCdtLoading(false);
     }
-  }, [tenantId]);
+  }, [tenantId, regionId]);
 
   useEffect(() => {
     fetchCdt();
   }, [fetchCdt]);
 
   // CDT 流量保护：每实例阈值 + 超限标记（与采样卡片独立加载，失败不挡主视图）
+  // 实例列表与配额都按所选地域，切地域要重拉，否则保护表一直是默认地域的实例。
   const fetchProtection = useCallback(async () => {
     if (!tenantId) return;
     setProtectionLoading(true);
     try {
-      const p = await getAliCdtProtection(tenantId);
+      const p = await getAliCdtProtection(tenantId, regionId);
       setProtection(p);
       setProtectionError('');
       setThresholdDrafts(Object.fromEntries(p.instances.map((i) => [i.instance_id, i.threshold_gb])));
@@ -121,7 +123,7 @@ export default function AliyunMonitoring() {
     } finally {
       setProtectionLoading(false);
     }
-  }, [tenantId]);
+  }, [tenantId, regionId]);
 
   useEffect(() => {
     fetchProtection();
@@ -131,7 +133,7 @@ export default function AliyunMonitoring() {
     if (!tenantId) return;
     setSavingId(instanceId);
     try {
-      await setAliCdtThreshold(tenantId, instanceId, patch);
+      await setAliCdtThreshold(tenantId, instanceId, patch, regionId);
       message.success('已保存，下轮保护检查（5 分钟内）起按新阈值判定');
       await fetchProtection();
     } finally {

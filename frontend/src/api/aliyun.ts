@@ -555,8 +555,8 @@ export interface AliCdtTraffic {
   sampled_at: string | null;
 }
 
-export async function getAliCdtTraffic(tenantId: number): Promise<AliCdtTraffic> {
-  const resp = await api.get('/api/v1/aliyun/cdt-traffic', { params: { tenant_id: tenantId } });
+export async function getAliCdtTraffic(tenantId: number, regionId?: string): Promise<AliCdtTraffic> {
+  const resp = await api.get('/api/v1/aliyun/cdt-traffic', { params: { tenant_id: tenantId, region_id: regionId || undefined } });
   return resp.data as AliCdtTraffic;
 }
 
@@ -590,8 +590,8 @@ export interface AliCdtProtection {
   instances: AliCdtProtectionInstance[];
 }
 
-export async function getAliCdtProtection(tenantId: number): Promise<AliCdtProtection> {
-  const resp = await api.get('/api/v1/aliyun/cdt-protection', { params: { tenant_id: tenantId } });
+export async function getAliCdtProtection(tenantId: number, regionId?: string): Promise<AliCdtProtection> {
+  const resp = await api.get('/api/v1/aliyun/cdt-protection', { params: { tenant_id: tenantId, region_id: regionId || undefined } });
   return resp.data as AliCdtProtection;
 }
 
@@ -599,10 +599,12 @@ export async function setAliCdtThreshold(
   tenantId: number,
   instanceId: string,
   patch: { threshold_gb?: number | null; reset_threshold?: boolean; enabled?: boolean },
+  regionId?: string,
 ): Promise<void> {
   await api.post('/api/v1/aliyun/cdt-protection/threshold', {
     tenant_id: tenantId,
     instance_id: instanceId,
+    region_id: regionId || undefined,
     ...patch,
   });
 }
