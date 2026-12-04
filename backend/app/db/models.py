@@ -10,10 +10,11 @@
 - operation_logs: 操作审计日志
 - ip_location_cache: IP 归属地缓存（ip-api.com 批量查询结果，TTL 30 天）
 - cdt_traffic_samples: CDT 流量定时采样（每租户每轮一池一行）
+- cdt_protection: CDT 流量保护（每实例一行：阈值 + 启用开关 + 持久超限标记）
 """
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
@@ -287,3 +288,32 @@ class CdtTrafficSample(Base):
     error: Mapped[str | None] = mapped_column(String(300), nullable=True)
     error_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)  # permission / api / config / no_data
     sampled_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class CdtProtection(Base):
+    """CDT 流量保护：每实例一行，阈值 + 持久超限标记。
+
+    threshold_gb 为 None 表示用默认阈值（配额的 90%）；enabled 关掉则该实例
+    不参与保护判定。over_limit 是持久标记（重启不丢）：超限停机后置位，
+    流量回落到阈值以下才清除；置位期间 worker 不再重复下发停机指令。
+    流量是账号级（同池共享），阈值是每实例各配各的，判定时都拿账号当月累计用量比。
+    """
+
+    __tablename__ = "cdt_protection"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    instance_id: Mapped[str] = mapped_column(String(255), index=True)
+    instance_name: Mapped[str] = mapped_column(String(255), default="")
+    threshold_gb: Mapped[float | None] = mapped_column(Float, nullable=True)  # None = 默认 90% 配额
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    over_limit: Mapped[bool] = mapped_column(Boolean, default=False)
+    over_limit_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_used_gb: Mapped[float | None] = mapped_column(Float, nullable=True)  # 上次判定用的流量值
+    last_stop_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)  # 实际生效的停机模式
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (UniqueConstraint("tenant_id", "instance_id"),)

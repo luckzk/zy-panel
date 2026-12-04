@@ -1356,6 +1356,80 @@ def cdt_traffic(
     })
 
 
+@router.get("/cdt-protection", summary="CDT 流量保护状态（每实例阈值 + 超限标记，只读）")
+def cdt_protection(
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """返回解析后的当月流量 + 每台实例的保护配置与超限标记。"""
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    try:
+        from ..services import cdt_protection_service
+        return ok(cdt_protection_service.protection_status(db, tenant))
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    except Exception:
+        log.exception("CDT 保护状态查询未知异常 tenant_id=%s", tenant_id)
+        return err(3100, "查询失败", status=500)
+
+
+class CdtThresholdIn(BaseModel):
+    tenant_id: int
+    instance_id: str
+    threshold_gb: float | None = None  # 不传 = 不改；reset_threshold=True = 恢复默认（配额的 90%）
+    reset_threshold: bool = False
+    enabled: bool | None = None
+
+
+@router.post("/cdt-protection/threshold", summary="设置实例 CDT 流量保护阈值")
+def set_cdt_threshold(body: CdtThresholdIn, _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tenant = db.get(models.Tenant, body.tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    if not body.instance_id.strip():
+        return err(3002, "instance_id 不能为空", status=400)
+    from ..providers.aliyun import CDT_POOL_QUOTAS, cdt_pool_of
+    quota = CDT_POOL_QUOTAS[cdt_pool_of(tenant.region or "")]
+    if body.threshold_gb is not None and not (0 < body.threshold_gb <= quota):
+        return err(3002, f"阈值须在 (0, {quota:.0f}] GB 之间（当前流量包配额 {quota:.0f} GB）", status=400)
+    try:
+        provider = get_provider(tenant)
+        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    from ..services import cdt_protection_service
+    row = cdt_protection_service.get_or_create_row(db, body.tenant_id, body.instance_id, inst.name)
+    old_effective = cdt_protection_service.effective_threshold(row, quota)
+    if body.reset_threshold:
+        row.threshold_gb = None
+    elif body.threshold_gb is not None:
+        row.threshold_gb = body.threshold_gb
+    if body.enabled is not None:
+        row.enabled = body.enabled
+    new_effective = cdt_protection_service.effective_threshold(row, quota)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_threshold_set",
+              f"CDT 流量保护：{inst.name}（{body.instance_id}）阈值 {old_effective:.2f} GB → "
+              f"{new_effective:.2f} GB（{'自定义' if row.threshold_gb is not None else '默认 90% 配额'}）"
+              f"{'' if row.enabled else '，保护已停用'}")
+    return ok({
+        "tenant_id": body.tenant_id,
+        "instance_id": body.instance_id,
+        "instance_name": inst.name,
+        "threshold_gb": new_effective,
+        "threshold_is_default": row.threshold_gb is None,
+        "enabled": bool(row.enabled),
+        "over_limit": bool(row.over_limit),
+    })
+
+
 # ---------------- 新建实例（按量付费） ----------------
 class AliInstanceCreateIn(BaseModel):
     tenant_id: int

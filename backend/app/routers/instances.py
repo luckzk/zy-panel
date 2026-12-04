@@ -160,6 +160,18 @@ def power_instance(instance_id: str, body: PowerAction, _user: models.User = Dep
         from ..providers.base import PowerAction as PAction, ProviderError
         try:
             provider = get_provider(tenant)
+            if provider_id == "aliyun" and body.action == "start":
+                # 手动开机守卫：CDT 流量已超阈值时禁止开机（调高阈值或等下月重置后再开）。
+                # 守卫本身异常时放行——绝不拿未知数据/内部故障拦人。
+                from ..services import cdt_protection_service
+                try:
+                    allowed, reason = cdt_protection_service.check_manual_start(
+                        db, tenant, provider, instance_id)
+                except Exception:
+                    log.warning("手动开机守卫异常，放行开机 tenant_id=%s", body.tenant_id, exc_info=True)
+                    allowed, reason = True, ""
+                if not allowed:
+                    return err(3405, reason, status=403)
             provider.power_instance(instance_id, PAction(body.action))
             return ok({"instance_id": instance_id, "action": body.action})
         except ProviderError as exc:
