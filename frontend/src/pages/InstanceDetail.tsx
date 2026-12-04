@@ -32,7 +32,7 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { getInstanceDetail, powerInstance, renameInstance, terminateInstance, type InstanceDetail as Detail } from '../api/instances';
+import { getInstanceDetail, getAliyunInstanceDetail, powerInstance, renameInstance, terminateInstance, type InstanceDetail as Detail } from '../api/instances';
 import {
   captureConsoleHistory,
   changeInstanceCompartment,
@@ -150,12 +150,13 @@ export default function InstanceDetailPage() {
     if (!tenantId || !id) return;
     setLoading(true);
     try {
-      const d = await getInstanceDetail(tenantId, id, regionId);
       if (isAliyun) {
-        setAliyunDetail(d as unknown as Record<string, unknown>);
+        // 阿里云分支读原始下划线字段：getInstanceDetail 会过 toInstance 映射成驼峰
+        // （spec->shape、memory_gb->memoryGb、tags 丢失），映射后全是 undefined。
+        setAliyunDetail(await getAliyunInstanceDetail(tenantId, id, regionId));
         setDetail(null);
       } else {
-        setDetail(d);
+        setDetail(await getInstanceDetail(tenantId, id, regionId));
         setAliyunDetail(null);
       }
     } catch {
@@ -289,7 +290,7 @@ export default function InstanceDetailPage() {
             </Descriptions.Item>
           </Descriptions>
         </Card>
-        <AliyunMonitorCard tenantId={tenantId} instanceId={String(a.id)} />
+        <AliyunMonitorCard tenantId={tenantId} instanceId={String(a.id)} regionId={regionId} />
       </div>
     );
   }
@@ -854,18 +855,18 @@ function OsMgmtTabView({ tenantId, instanceId, histId, setHistId, histContent, s
 
 /* ================= 监视 Tab ================= */
 /** 阿里云实例监控卡片（CMS 指标） */
-function AliyunMonitorCard({ tenantId, instanceId }: { tenantId: number; instanceId: string }) {
+function AliyunMonitorCard({ tenantId, instanceId, regionId }: { tenantId: number; instanceId: string; regionId?: string }) {
   const [charts, setCharts] = useState<{ metric: string; title: string; points: { time: string; value: number }[]; error?: string }[] | null>(null);
   const [hours, setHours] = useState(6);
 
   useEffect(() => {
     let cancelled = false;
     setCharts(null);
-    getAliInstanceMetrics(tenantId, instanceId, hours)
+    getAliInstanceMetrics(tenantId, instanceId, hours, regionId)
       .then((cs) => { if (!cancelled) setCharts(cs); })
       .catch(() => { if (!cancelled) setCharts([]); });
     return () => { cancelled = true; };
-  }, [tenantId, instanceId, hours]);
+  }, [tenantId, instanceId, hours, regionId]);
 
   const hasData = (charts ?? []).some((c) => c.points.length > 0);
   return (

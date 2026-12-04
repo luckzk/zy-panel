@@ -99,9 +99,9 @@ export async function releaseAliEip(tenantId: number, allocationId: string): Pro
   });
 }
 
-export async function getAliInstanceMetrics(tenantId: number, instanceId: string, hours = 6): Promise<MetricChart[]> {
+export async function getAliInstanceMetrics(tenantId: number, instanceId: string, hours = 6, regionId?: string): Promise<MetricChart[]> {
   const resp = await api.get(`/api/v1/aliyun/instances/${encodeURIComponent(instanceId)}/metrics`, {
-    params: { tenant_id: tenantId, hours },
+    params: { tenant_id: tenantId, hours, region_id: regionId || undefined },
   });
   const data = resp.data as { charts?: MetricChart[] };
   return data.charts ?? [];

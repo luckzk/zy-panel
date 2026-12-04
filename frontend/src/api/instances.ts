@@ -134,6 +134,16 @@ export interface InstanceDetail extends Instance {
   networkBandwidthGbps: number | null;
 }
 
+/** 阿里云实例详情（原始 DTO，不走 toInstance 映射）。
+ * getInstanceDetail 会把返回映射成驼峰的 OCI 风格对象（spec->shape、memory_gb->memoryGb、tags 丢失），
+ * 而详情页阿里云分支读的是下划线原字段，映射后全是 undefined、页面全显示 '-'，故阿里云单独取原始数据。 */
+export async function getAliyunInstanceDetail(tenantId: number, instanceId: string, regionId?: string): Promise<Record<string, unknown>> {
+  const resp = await api.get(`/api/v1/instances/${encodeURIComponent(instanceId)}`, {
+    params: { tenant_id: tenantId, region_id: regionId || undefined },
+  });
+  return resp.data as Record<string, unknown>;
+}
+
 /** 实例详情（真实 OCI 查询；阿里云须传实例所在地域，否则默认地域查不到会 3404） */
 export async function getInstanceDetail(tenantId: number, instanceId: string, regionId?: string): Promise<InstanceDetail> {
   const resp = await api.get(`/api/v1/instances/${encodeURIComponent(instanceId)}`, {
