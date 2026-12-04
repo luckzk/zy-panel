@@ -1315,6 +1315,7 @@ def monitoring_overview(
 @router.get("/cdt-traffic", summary="CDT 流量（当月累计，定时采样最新值，只读）")
 def cdt_traffic(
     tenant_id: int = Query(description="租户 ID（必填）"),
+    region_id: str | None = Query(default=None, description="地域，不填用租户默认地域；流量包按地域分中国内地/非中国内地两池"),
     _user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1330,14 +1331,15 @@ def cdt_traffic(
         return err(2001, "租户不存在", status=404)
     if (getattr(tenant, "provider", None) or "") != "aliyun":
         return err(2002, "该租户不是阿里云账号", status=400)
+    pool = cdt_pool_of(region_id or tenant.region or "")
     sample = (
         db.query(models.CdtTrafficSample)
-        .filter(models.CdtTrafficSample.tenant_id == tenant_id)
+        .filter(models.CdtTrafficSample.tenant_id == tenant_id,
+                models.CdtTrafficSample.pool == pool)
         .order_by(models.CdtTrafficSample.id.desc())
         .first()
     )
     if sample is None:
-        pool = cdt_pool_of(tenant.region or "")
         return ok({
             "tenant_id": tenant_id,
             "pool": pool,
@@ -1368,6 +1370,7 @@ def cdt_traffic(
 @router.get("/cdt-protection", summary="CDT 流量保护状态（每实例阈值 + 超限标记，只读）")
 def cdt_protection(
     tenant_id: int = Query(description="租户 ID（必填）"),
+    region_id: str | None = Query(default=None, description="地域，不填用租户默认地域；实例列表与配额按该地域的流量包算"),
     _user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -1379,7 +1382,7 @@ def cdt_protection(
         return err(2002, "该租户不是阿里云账号", status=400)
     try:
         from ..services import cdt_protection_service
-        return ok(cdt_protection_service.protection_status(db, tenant))
+        return ok(cdt_protection_service.protection_status(db, tenant, region_id))
     except ProviderError as exc:
         return err(exc.code, exc.message, status=exc.http_status)
     except Exception:
@@ -1390,6 +1393,7 @@ def cdt_protection(
 class CdtThresholdIn(BaseModel):
     tenant_id: int
     instance_id: str
+    region_id: str | None = None  # 实例所在地域，不传用租户默认地域（配额校验与实例校验都按它）
     threshold_gb: float | None = None  # 不传 = 不改；reset_threshold=True = 恢复默认（配额的 90%）
     reset_threshold: bool = False
     enabled: bool | None = None
@@ -1405,12 +1409,12 @@ def set_cdt_threshold(body: CdtThresholdIn, _user: models.User = Depends(get_cur
     if not body.instance_id.strip():
         return err(3002, "instance_id 不能为空", status=400)
     from ..providers.aliyun import CDT_POOL_QUOTAS, cdt_pool_of
-    quota = CDT_POOL_QUOTAS[cdt_pool_of(tenant.region or "")]
+    quota = CDT_POOL_QUOTAS[cdt_pool_of(body.region_id or tenant.region or "")]
     if body.threshold_gb is not None and not (0 < body.threshold_gb <= quota):
         return err(3002, f"阈值须在 (0, {quota:.0f}] GB 之间（当前流量包配额 {quota:.0f} GB）", status=400)
     try:
         provider = get_provider(tenant)
-        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+        inst = provider.get_instance(body.instance_id, region_id=body.region_id)  # 校验实例存在，顺带取显示名
     except ProviderError as exc:
         return err(exc.code, exc.message, status=exc.http_status)
     from ..services import cdt_protection_service
