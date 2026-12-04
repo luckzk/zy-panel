@@ -7,6 +7,7 @@ from .ip_worker import run_ip_tasks
 from .scheduled_worker import run_scheduled_tasks
 from .snatch_worker import poll_snatch_tasks
 from .aliyun_spot_worker import poll_spot_tasks
+from .cdt_worker import poll_cdt_traffic
 from ..services.report_service import check_and_send_daily_report
 
 log = logging.getLogger(__name__)
@@ -15,6 +16,7 @@ SNATCH_POLL_INTERVAL_SEC = 15  # 全局扫描节拍；各任务的实际间隔�
 IP_CHANGE_POLL_INTERVAL_SEC = 30  # 换 IP 任务轮询间隔
 SCHEDULED_TASK_INTERVAL_SEC = 60  # 定时任务（cron）扫描间隔
 DAILY_REPORT_CHECK_INTERVAL_SEC = 300  # 每日报告到点检查间隔（具体发送时间由 daily_report_time 配置决定）
+CDT_TRAFFIC_INTERVAL_SEC = 300  # CDT 流量采样间隔
 
 scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
@@ -61,14 +63,22 @@ def start_scheduler() -> None:
         replace_existing=True,
         max_instances=1,  # 巡检聚合可能较慢，防止重叠
     )
-    # TODO: 流量定时采集、配额定时刷新
+    scheduler.add_job(
+        poll_cdt_traffic,
+        "interval",
+        seconds=CDT_TRAFFIC_INTERVAL_SEC,
+        id="cdt-traffic-poll",
+        replace_existing=True,
+        max_instances=1,  # CDT 接口按账号计费周期采样，防止重叠
+    )
     scheduler.start()
     log.info(
-        "APScheduler 已启动，抢机轮询间隔 %ss，换 IP 轮询间隔 %ss，定时任务扫描间隔 %ss，每日报告检查间隔 %ss",
+        "APScheduler 已启动，抢机轮询间隔 %ss，换 IP 轮询间隔 %ss，定时任务扫描间隔 %ss，每日报告检查间隔 %ss，CDT 流量采样间隔 %ss",
         SNATCH_POLL_INTERVAL_SEC,
         IP_CHANGE_POLL_INTERVAL_SEC,
         SCHEDULED_TASK_INTERVAL_SEC,
         DAILY_REPORT_CHECK_INTERVAL_SEC,
+        CDT_TRAFFIC_INTERVAL_SEC,
     )
 
 

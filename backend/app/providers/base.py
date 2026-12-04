@@ -43,6 +43,7 @@ class Capability(str, Enum):
     VPC = "vpc"  # VPC / 交换机
     OSS = "oss"  # 对象存储
     RDS = "rds"  # 关系型数据库
+    CDT = "cdt"  # CDT 流量（ListCdtInternetTraffic）
 
 
 class ProviderError(Exception):

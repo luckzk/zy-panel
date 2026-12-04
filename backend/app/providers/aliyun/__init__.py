@@ -30,6 +30,37 @@ STATUS_MAP = {
     "Stopped": ProviderStatus.STOPPED,
 }
 
+# ---------------- CDT 流量 ----------------
+# CDT 免费额度按账号分两个池：中国内地 20 GB/月、非中国内地（含中国香港）200 GB/月。
+# 流量是账号级不是实例级：同池全部地域的用量合并累计，只取本机地域会漏算。
+CDT_DOMAIN = "cdt.aliyuncs.com"
+CDT_VERSION = "2021-08-13"
+CDT_REGION = "cn-hongkong"  # CDT 接口地域固定香港
+CDT_POOL_CHINA = "china"
+CDT_POOL_INTERNATIONAL = "international"
+CDT_POOL_QUOTAS = {CDT_POOL_CHINA: 20.0, CDT_POOL_INTERNATIONAL: 200.0}
+CDT_POOL_LABELS = {CDT_POOL_CHINA: "中国内地", CDT_POOL_INTERNATIONAL: "非中国内地（含香港）"}
+_CDT_MAX_PAGES = 5
+_CDT_PERMISSION_HINTS = ("403", "Forbidden", "NoPermission", "AccessDenied", "Unauthorized", "not authorized", "无权限", "没有权限")
+
+
+def cdt_pool_of(region_id: str | None) -> str:
+    """地域所属的 CDT 流量包。判定连可用区后缀一起认（cn-hongkong-b 也归海外）；
+    拿不准时宁可判成海外，否则配额从 200 掉到 20 会误判超限。"""
+    region = (region_id or "").strip()
+    if region.startswith("cn-hongkong"):
+        return CDT_POOL_INTERNATIONAL
+    if region.startswith("cn-"):
+        return CDT_POOL_CHINA
+    return CDT_POOL_INTERNATIONAL
+
+
+def _classify_cdt_error(msg: str) -> str:
+    """CDT 错误分类：permission（缺 AliyunCDTReadOnlyAccess 等）/ api。"""
+    if any(h in msg for h in _CDT_PERMISSION_HINTS):
+        return "permission"
+    return "api"
+
 
 def _text(v) -> str:
     if isinstance(v, str):
@@ -55,6 +86,7 @@ class AliyunProvider(CloudProvider):
         Capability.VPC,  # VPC / 交换机
         Capability.OSS,  # 对象存储
         Capability.RDS,  # RDS 数据库
+        Capability.CDT,  # CDT 流量
     }
 
     # ---------------- 客户端 ----------------
@@ -342,6 +374,85 @@ class AliyunProvider(CloudProvider):
             })
         products.sort(key=lambda x: -x["amount"])
         return {"billing_cycle": d.get("BillingCycle", cycle), "total": round(total, 2), "products": products}
+
+    # ---------------- CDT 流量 ----------------
+    def _cdt_traffic_details(self) -> tuple[list[dict], bool]:
+        """拉全账号的 TrafficDetails，返回 (明细, 是否取全)。
+
+        防御两点，都是“少算流量”的坑（少算意味着保护失效）：
+        1. 明细多在顶层 TrafficDetails，少数包在 Data 里，两种都认；
+        2. 分页：返回 NextToken 时按 token 续拉（上限 5 页），没取全时 complete=False，
+           调用方据此拒绝把“没有这个地域”解释成“用量为 0”。
+        """
+        from aliyunsdkcore.request import CommonRequest
+
+        client, _ = self._client(CDT_REGION)
+        details: list[dict] = []
+        token = ""
+        for _ in range(_CDT_MAX_PAGES):
+            req = CommonRequest()
+            req.set_domain(CDT_DOMAIN)
+            req.set_version(CDT_VERSION)
+            req.set_action_name("ListCdtInternetTraffic")
+            req.set_method("POST")
+            req.set_protocol_type("https")
+            req.set_accept_format("json")
+            if token:
+                req.add_query_param("NextToken", token)
+            try:
+                raw = client.do_action_with_exception(req)
+            except Exception as exc:
+                raise ProviderError(3104, f"阿里云 CDT 流量查询失败：{str(exc)[:200]}", 502)
+            try:
+                data = json.loads(_text(raw))
+            except ValueError as exc:
+                raise ProviderError(3104, f"阿里云 CDT 返回解析失败：{exc}", 502)
+            nested = data.get("Data")
+            payload = nested if isinstance(nested, dict) else data
+            items = payload.get("TrafficDetails") or []
+            if isinstance(items, dict):
+                items = [items]
+            details.extend(items)
+            token = str(data.get("NextToken") or payload.get("NextToken") or "").strip()
+            if not token:
+                return details, True
+        return details, False
+
+    def get_cdt_traffic(self) -> dict:
+        """CDT 当月累计流量（GB）：本租户地域所属流量包在账号内的合计。
+
+        返回 {pool, pool_label, used_gb, quota_gb, available, error, error_kind}。
+        读不到明细时 used_gb 为 None 且 available=False，绝不折算成 0——
+        0 的含义是“本月没跑流量”，会把后续的流量保护悄悄关掉。
+        """
+        self.require(Capability.CDT)
+        region = self.credentials.get("region_id") or ""
+        pool = cdt_pool_of(region)
+        quota = CDT_POOL_QUOTAS[pool]
+        base = {"pool": pool, "pool_label": CDT_POOL_LABELS[pool], "quota_gb": quota}
+        try:
+            details, complete = self._cdt_traffic_details()
+        except ProviderError as exc:
+            return {**base, "used_gb": None, "available": False,
+                    "error": exc.message, "error_kind": _classify_cdt_error(exc.message)}
+        if not details:
+            return {**base, "used_gb": None, "available": False,
+                    "error": "CDT 接口调用成功，但本月暂无流量记录", "error_kind": "api"}
+        matched = []
+        for item in details:
+            # 字段名两个版本都认：文档写 BusinessRegionId，少数返回里是 RegionId
+            item_region = str(item.get("BusinessRegionId") or item.get("RegionId") or "").strip()
+            if not item_region:
+                continue
+            if cdt_pool_of(item_region) == pool:
+                matched.append(item)
+        if not matched and not complete:
+            # 没匹配到同池明细且分页没取全：可能就在没拉到的那几页里，不能当成 0
+            return {**base, "used_gb": None, "available": False,
+                    "error": "CDT 流量分页未取全，无法判定用量", "error_kind": "api"}
+        total_bytes = sum(float(item.get("Traffic", 0) or 0) for item in matched)
+        return {**base, "used_gb": round(total_bytes / (1024 ** 3), 4),
+                "available": True, "error": None, "error_kind": None}
 
     # ---------------- 抢占式实例任务支持 ----------------
     def list_instance_types(self, zone_id: str = "", region_id: str | None = None) -> list[dict]:
