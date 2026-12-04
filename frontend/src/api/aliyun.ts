@@ -560,6 +560,53 @@ export async function getAliCdtTraffic(tenantId: number): Promise<AliCdtTraffic>
   return resp.data as AliCdtTraffic;
 }
 
+/* ---------------- CDT 流量保护 ---------------- */
+export interface AliCdtProtectionInstance {
+  instance_id: string;
+  instance_name: string;
+  status: string;
+  threshold_gb: number;
+  threshold_is_default: boolean;
+  enabled: boolean;
+  over_limit: boolean;
+  over_limit_at: string | null;
+  last_checked_at: string | null;
+  last_used_gb: number | null;
+  last_stop_mode: string | null;
+  last_error: string | null;
+}
+
+export interface AliCdtProtection {
+  tenant_id: number;
+  pool: string;
+  pool_label: string;
+  /** 判定用流量（GB，带空读数兜底；与 /cdt-traffic 的展示值可能不同） */
+  used_gb: number;
+  /** live：最新采样 / reused：沿用本月旧值 / new_month_zero：新计费月按 0 */
+  used_source: string;
+  used_note: string;
+  quota_gb: number;
+  sampled_at: string | null;
+  instances: AliCdtProtectionInstance[];
+}
+
+export async function getAliCdtProtection(tenantId: number): Promise<AliCdtProtection> {
+  const resp = await api.get('/api/v1/aliyun/cdt-protection', { params: { tenant_id: tenantId } });
+  return resp.data as AliCdtProtection;
+}
+
+export async function setAliCdtThreshold(
+  tenantId: number,
+  instanceId: string,
+  patch: { threshold_gb?: number | null; reset_threshold?: boolean; enabled?: boolean },
+): Promise<void> {
+  await api.post('/api/v1/aliyun/cdt-protection/threshold', {
+    tenant_id: tenantId,
+    instance_id: instanceId,
+    ...patch,
+  });
+}
+
 /* ---------------- 新建实例（按量付费） ---------------- */
 export interface AliInstanceCreateInput {
   region_id: string;

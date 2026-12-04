@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, Button, Card, Col, Empty, Progress, Row, Select, Space, Spin, Statistic } from 'antd';
+import { Alert, Button, Card, Col, Empty, InputNumber, Progress, Row, Select, Space, Spin, Statistic, Switch, Table, Tag, message } from 'antd';
 import { ArrowDownOutlined, ArrowUpOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { EChartsOption } from 'echarts';
 import Chart from '../components/Chart';
 import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
-import { getAliCdtTraffic, getAliMonitoringOverview, type AliCdtTraffic, type AliMonitoringOverview } from '../api/aliyun';
+import { getAliCdtProtection, getAliCdtTraffic, getAliMonitoringOverview, setAliCdtThreshold, type AliCdtProtection, type AliCdtProtectionInstance, type AliCdtTraffic, type AliMonitoringOverview } from '../api/aliyun';
 
 const HOURS_OPTIONS = [
   { label: '近 1 小时', value: 1 },
@@ -43,6 +43,11 @@ export default function AliyunMonitoring() {
   const [cdt, setCdt] = useState<AliCdtTraffic | null>(null);
   const [cdtLoading, setCdtLoading] = useState(false);
   const [cdtError, setCdtError] = useState('');
+  const [protection, setProtection] = useState<AliCdtProtection | null>(null);
+  const [protectionLoading, setProtectionLoading] = useState(false);
+  const [protectionError, setProtectionError] = useState('');
+  const [thresholdDrafts, setThresholdDrafts] = useState<Record<string, number>>({});
+  const [savingId, setSavingId] = useState<string | null>(null);
 
   // 阿里云租户列表
   useEffect(() => {
@@ -100,6 +105,118 @@ export default function AliyunMonitoring() {
   useEffect(() => {
     fetchCdt();
   }, [fetchCdt]);
+
+  // CDT 流量保护：每实例阈值 + 超限标记（与采样卡片独立加载，失败不挡主视图）
+  const fetchProtection = useCallback(async () => {
+    if (!tenantId) return;
+    setProtectionLoading(true);
+    try {
+      const p = await getAliCdtProtection(tenantId);
+      setProtection(p);
+      setProtectionError('');
+      setThresholdDrafts(Object.fromEntries(p.instances.map((i) => [i.instance_id, i.threshold_gb])));
+    } catch {
+      setProtection(null);
+      setProtectionError('CDT 流量保护状态请求失败，请稍后重试');
+    } finally {
+      setProtectionLoading(false);
+    }
+  }, [tenantId]);
+
+  useEffect(() => {
+    fetchProtection();
+  }, [fetchProtection]);
+
+  const saveThreshold = async (instanceId: string, patch: { threshold_gb?: number | null; reset_threshold?: boolean; enabled?: boolean }) => {
+    if (!tenantId) return;
+    setSavingId(instanceId);
+    try {
+      await setAliCdtThreshold(tenantId, instanceId, patch);
+      message.success('已保存，下轮保护检查（5 分钟内）起按新阈值判定');
+      await fetchProtection();
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const onSaveThreshold = (r: AliCdtProtectionInstance) => {
+    const quota = protection?.quota_gb ?? 0;
+    const v = thresholdDrafts[r.instance_id] ?? r.threshold_gb;
+    if (!(v > 0 && v <= quota)) {
+      message.warning(`阈值须在 (0, ${quota}] GB 之间`);
+      return;
+    }
+    void saveThreshold(r.instance_id, { threshold_gb: v });
+  };
+
+  const protectionColumns = [
+    {
+      title: '实例', key: 'instance',
+      render: (_: unknown, r: AliCdtProtectionInstance) => (
+        <div>
+          <div>{r.instance_name}</div>
+          <div style={{ fontSize: 12, color: 'rgba(0,0,0,0.45)' }}>{r.instance_id}</div>
+        </div>
+      ),
+    },
+    {
+      title: '状态', dataIndex: 'status', key: 'status', width: 100,
+      render: (s: string) => (
+        <Tag color={s === 'RUNNING' ? 'green' : s === 'STOPPED' ? 'default' : 'blue'}>{s}</Tag>
+      ),
+    },
+    {
+      title: '阈值（GB）', key: 'threshold', width: 300,
+      render: (_: unknown, r: AliCdtProtectionInstance) => (
+        <Space>
+          <InputNumber
+            min={0.1}
+            max={protection?.quota_gb}
+            step={1}
+            precision={2}
+            style={{ width: 110 }}
+            value={thresholdDrafts[r.instance_id] ?? r.threshold_gb}
+            onChange={(v) => setThresholdDrafts((d) => ({ ...d, [r.instance_id]: Number(v) }))}
+          />
+          <Button size="small" type="primary" loading={savingId === r.instance_id} onClick={() => onSaveThreshold(r)}>
+            保存
+          </Button>
+          {!r.threshold_is_default && (
+            <Button size="small" loading={savingId === r.instance_id} onClick={() => saveThreshold(r.instance_id, { reset_threshold: true })}>
+              恢复默认
+            </Button>
+          )}
+          {r.threshold_is_default && <Tag>默认 90%</Tag>}
+        </Space>
+      ),
+    },
+    {
+      title: '保护状态', key: 'protection', width: 220,
+      render: (_: unknown, r: AliCdtProtectionInstance) => (
+        <div>
+          {r.over_limit ? (
+            <Tag color="red">超限已停机</Tag>
+          ) : !r.enabled ? (
+            <Tag>未启用</Tag>
+          ) : (
+            <Tag color="green">保护中</Tag>
+          )}
+          {r.over_limit_at && <div style={{ fontSize: 12, color: 'rgba(0,0,0,0.45)' }}>{fmtTime(r.over_limit_at)}</div>}
+          {r.last_error && <div style={{ fontSize: 12, color: '#cf1322' }}>{r.last_error}</div>}
+        </div>
+      ),
+    },
+    {
+      title: '启用', key: 'enabled', width: 80,
+      render: (_: unknown, r: AliCdtProtectionInstance) => (
+        <Switch
+          checked={r.enabled}
+          loading={savingId === r.instance_id}
+          onChange={(v) => saveThreshold(r.instance_id, { enabled: v })}
+        />
+      ),
+    },
+  ];
 
   const instances = data?.instances ?? [];
   const selected = useMemo(
@@ -212,7 +329,7 @@ export default function AliyunMonitoring() {
             onChange={setSelectedIds}
             options={instances.map((i) => ({ label: i.instance_name || i.instance_id, value: i.instance_id }))}
           />
-          <Button icon={<ReloadOutlined />} onClick={() => { fetchData(); fetchCdt(); }} loading={loading}>
+          <Button icon={<ReloadOutlined />} onClick={() => { fetchData(); fetchCdt(); fetchProtection(); }} loading={loading}>
             刷新
           </Button>
         </Space>
@@ -260,6 +377,42 @@ export default function AliyunMonitoring() {
                   format={(p) => `${p?.toFixed(1)}%`}
                   style={{ marginTop: 12 }}
                 />
+              </>
+            )}
+          </Card>
+
+          <Card
+            title="CDT 流量保护（超限自动停机）"
+            style={{ marginBottom: 16 }}
+            extra={<Button size="small" icon={<ReloadOutlined />} onClick={fetchProtection} loading={protectionLoading}>刷新</Button>}
+          >
+            {protectionLoading && !protection ? (
+              <Spin />
+            ) : protectionError ? (
+              <Alert type="error" showIcon message={protectionError} />
+            ) : !protection ? (
+              <Alert type="info" showIcon message="暂无保护状态数据" />
+            ) : (
+              <>
+                <div style={{ marginBottom: 12 }}>
+                  当月判定用流量：<b>{protection.used_gb.toFixed(2)} GB</b>
+                  （{protection.pool_label}流量包，配额 {protection.quota_gb} GB）
+                  {protection.used_source === 'reused' && <Tag color="orange" style={{ marginLeft: 8 }}>沿用本月旧值</Tag>}
+                  {protection.used_source === 'new_month_zero' && <Tag color="blue" style={{ marginLeft: 8 }}>新计费月</Tag>}
+                  {protection.used_note && <span style={{ color: 'rgba(0,0,0,0.45)', marginLeft: 8 }}>{protection.used_note}</span>}
+                </div>
+                <Table<AliCdtProtectionInstance>
+                  size="small"
+                  rowKey="instance_id"
+                  dataSource={protection.instances}
+                  columns={protectionColumns}
+                  pagination={false}
+                  locale={{ emptyText: '该租户下暂无实例（保护覆盖全部实例，有实例后自动出现）' }}
+                />
+                <div style={{ marginTop: 8, fontSize: 12, color: 'rgba(0,0,0,0.45)' }}>
+                  阈值默认配额的 90%，超限时自动按节省停机停机（不支持则退化普通停机），流量回落后标记自动清除（不会自动开机）。
+                  超限实例手动开机将被拒绝，请调高阈值或等下月流量重置。
+                </div>
               </>
             )}
           </Card>
