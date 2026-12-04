@@ -452,41 +452,62 @@ class AliyunProvider(CloudProvider):
                 return details, True
         return details, False
 
-    def get_cdt_traffic(self) -> dict:
-        """CDT 当月累计流量（GB）：本租户地域所属流量包在账号内的合计。
+    def get_cdt_traffic_all(self) -> list[dict]:
+        """CDT 当月累计流量（GB）：两个流量包各一条。
 
-        返回 {pool, pool_label, used_gb, quota_gb, available, error, error_kind}。
-        读不到明细时 used_gb 为 None 且 available=False，绝不折算成 0——
-        0 的含义是“本月没跑流量”，会把后续的流量保护悄悄关掉。
+        一次接口调用返回全部地域明细，这里按池分别求和（中国内地 20GB /
+        非中国内地 200GB），每条 {pool, pool_label, used_gb, quota_gb,
+        available, error, error_kind}。读不到某池明细时该条 used_gb 为 None
+        且 available=False，绝不折算成 0——0 的含义是“本月没跑流量”，
+        会把后续的流量保护悄悄关掉。
         """
         self.require(Capability.CDT)
-        region = self.credentials.get("region_id") or ""
-        pool = cdt_pool_of(region)
-        quota = CDT_POOL_QUOTAS[pool]
-        base = {"pool": pool, "pool_label": CDT_POOL_LABELS[pool], "quota_gb": quota}
+        pools = (CDT_POOL_CHINA, CDT_POOL_INTERNATIONAL)
+
+        def _base(pool: str) -> dict:
+            return {"pool": pool, "pool_label": CDT_POOL_LABELS[pool],
+                    "quota_gb": CDT_POOL_QUOTAS[pool]}
+
         try:
             details, complete = self._cdt_traffic_details()
         except ProviderError as exc:
-            return {**base, "used_gb": None, "available": False,
-                    "error": exc.message, "error_kind": _classify_cdt_error(exc.message)}
+            return [{**_base(p), "used_gb": None, "available": False,
+                     "error": exc.message, "error_kind": _classify_cdt_error(exc.message)}
+                    for p in pools]
         if not details:
-            return {**base, "used_gb": None, "available": False,
-                    "error": "CDT 接口调用成功，但本月暂无流量记录", "error_kind": "api"}
-        matched = []
-        for item in details:
-            # 字段名两个版本都认：文档写 BusinessRegionId，少数返回里是 RegionId
-            item_region = str(item.get("BusinessRegionId") or item.get("RegionId") or "").strip()
-            if not item_region:
+            return [{**_base(p), "used_gb": None, "available": False,
+                     "error": "CDT 接口调用成功，但本月暂无流量记录", "error_kind": "api"}
+                    for p in pools]
+        out = []
+        for pool in pools:
+            matched = []
+            for item in details:
+                # 字段名两个版本都认：文档写 BusinessRegionId，少数返回里是 RegionId
+                item_region = str(item.get("BusinessRegionId") or item.get("RegionId") or "").strip()
+                if not item_region:
+                    continue
+                if cdt_pool_of(item_region) == pool:
+                    matched.append(item)
+            if not matched and not complete:
+                # 没匹配到同池明细且分页没取全：可能就在没拉到的那几页里，不能当成 0
+                out.append({**_base(pool), "used_gb": None, "available": False,
+                            "error": "CDT 流量分页未取全，无法判定用量", "error_kind": "api"})
                 continue
-            if cdt_pool_of(item_region) == pool:
-                matched.append(item)
-        if not matched and not complete:
-            # 没匹配到同池明细且分页没取全：可能就在没拉到的那几页里，不能当成 0
-            return {**base, "used_gb": None, "available": False,
-                    "error": "CDT 流量分页未取全，无法判定用量", "error_kind": "api"}
-        total_bytes = sum(float(item.get("Traffic", 0) or 0) for item in matched)
-        return {**base, "used_gb": round(total_bytes / (1024 ** 3), 4),
-                "available": True, "error": None, "error_kind": None}
+            total_bytes = sum(float(item.get("Traffic", 0) or 0) for item in matched)
+            out.append({**_base(pool), "used_gb": round(total_bytes / (1024 ** 3), 4),
+                        "available": True, "error": None, "error_kind": None})
+        return out
+
+    def get_cdt_traffic(self) -> dict:
+        """单池兼容入口：返回租户地域所属流量包的那一条（实时判定仍按存的地域走）。"""
+        region = self.credentials.get("region_id") or ""
+        pool = cdt_pool_of(region)
+        for entry in self.get_cdt_traffic_all():
+            if entry["pool"] == pool:
+                return entry
+        return {"pool": pool, "pool_label": CDT_POOL_LABELS[pool],
+                "quota_gb": CDT_POOL_QUOTAS[pool], "used_gb": None,
+                "available": False, "error": "未取到该流量包数据", "error_kind": "api"}
 
     # ---------------- 抢占式实例任务支持 ----------------
     def list_instance_types(self, zone_id: str = "", region_id: str | None = None) -> list[dict]:
