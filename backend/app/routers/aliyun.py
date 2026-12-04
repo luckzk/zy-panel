@@ -265,6 +265,7 @@ def instance_metrics(
     instance_id: str,
     tenant_id: int = Query(description="租户 ID（必填）"),
     hours: int = Query(default=6, ge=1, le=72, description="回看小时数"),
+    region_id: str | None = Query(default=None, description="阿里云地域 ID（不传则用租户默认地域）"),
     _user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -272,7 +273,7 @@ def instance_metrics(
     if e:
         return e
     try:
-        return ok({"instance_id": instance_id, "charts": p.get_instance_metrics(instance_id, hours)})
+        return ok({"instance_id": instance_id, "charts": p.get_instance_metrics(instance_id, hours, region_id=region_id)})
     except ProviderError as exc:
         return _handle(exc)
     except Exception as exc:
