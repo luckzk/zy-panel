@@ -107,6 +107,8 @@ export default function InstanceDetailPage() {
   const tenantId = Number(searchParams.get('tenant_id') || 0);
   const provider = searchParams.get('provider') || 'oci';
   const isAliyun = provider === 'aliyun';
+  /** 列表页带过来的实例所在地域（阿里云详情/电源操作必须查这个地域） */
+  const regionId = searchParams.get('region') || undefined;
   const navigate = useNavigate();
 
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -148,7 +150,7 @@ export default function InstanceDetailPage() {
     if (!tenantId || !id) return;
     setLoading(true);
     try {
-      const d = await getInstanceDetail(tenantId, id);
+      const d = await getInstanceDetail(tenantId, id, regionId);
       if (isAliyun) {
         setAliyunDetail(d as unknown as Record<string, unknown>);
         setDetail(null);
@@ -162,7 +164,7 @@ export default function InstanceDetailPage() {
     } finally {
       setLoading(false);
     }
-  }, [tenantId, id, isAliyun]);
+  }, [tenantId, id, isAliyun, regionId]);
 
   useEffect(() => {
     loadDetail();
@@ -200,7 +202,7 @@ export default function InstanceDetailPage() {
   const doPower = async (action: 'start' | 'stop' | 'reboot') => {
     setOpLoading(true);
     try {
-      await powerInstance(tenantId, id, action);
+      await powerInstance(tenantId, id, action, regionId);
       message.success('操作已提交');
       setTimeout(loadDetail, 3000);
     } finally {

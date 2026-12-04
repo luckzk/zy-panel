@@ -134,10 +134,10 @@ export interface InstanceDetail extends Instance {
   networkBandwidthGbps: number | null;
 }
 
-/** 实例详情（真实 OCI 查询） */
-export async function getInstanceDetail(tenantId: number, instanceId: string): Promise<InstanceDetail> {
+/** 实例详情（真实 OCI 查询；阿里云须传实例所在地域，否则默认地域查不到会 3404） */
+export async function getInstanceDetail(tenantId: number, instanceId: string, regionId?: string): Promise<InstanceDetail> {
   const resp = await api.get(`/api/v1/instances/${encodeURIComponent(instanceId)}`, {
-    params: { tenant_id: tenantId },
+    params: { tenant_id: tenantId, region_id: regionId || undefined },
   });
   const b = resp.data as BackendInstance & {
     compartment_id?: string;
@@ -193,10 +193,11 @@ export async function getInstanceDetail(tenantId: number, instanceId: string): P
 export type PowerOp = 'start' | 'stop' | 'reboot';
 
 /** 电源操作：start | stop | reboot */
-export async function powerInstance(tenantId: number, instanceId: string, action: PowerOp): Promise<void> {
+export async function powerInstance(tenantId: number, instanceId: string, action: PowerOp, regionId?: string): Promise<void> {
   await api.post(`/api/v1/instances/${encodeURIComponent(instanceId)}/power`, {
     tenant_id: tenantId,
     action,
+    region_id: regionId || undefined,
   });
 }
 

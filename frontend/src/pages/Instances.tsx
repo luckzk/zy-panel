@@ -120,11 +120,12 @@ export default function Instances() {
   const isAliyunTenant = tenants.find((t) => t.id === tenantId)?.provider === 'aliyun';
   const navigate = useNavigate();
 
-  /** 打开详情（整页） */
+  /** 打开详情（整页；阿里云须把当前浏览地域带过去，否则详情只查租户默认地域会 3404） */
   const openDetail = (record: Instance) => {
     if (tenantId === undefined) return;
     const provider = record.provider || 'oci';
-    navigate(`/instances/${encodeURIComponent(record.id)}?tenant_id=${tenantId}&provider=${provider}`);
+    const region = regionId || tenants.find((t) => t.id === tenantId)?.region || '';
+    navigate(`/instances/${encodeURIComponent(record.id)}?tenant_id=${tenantId}&provider=${provider}${region ? `&region=${encodeURIComponent(region)}` : ''}`);
   };
 
   // 改名弹窗
@@ -221,7 +222,7 @@ export default function Instances() {
     try {
       for (const id of ids) {
         try {
-          await powerInstance(tenantId, String(id), action);
+          await powerInstance(tenantId, String(id), action, regionId || tenants.find((t) => t.id === tenantId)?.region);
           okCount++;
         } catch {
           /* 单台失败已由拦截器提示，继续处理其余 */
