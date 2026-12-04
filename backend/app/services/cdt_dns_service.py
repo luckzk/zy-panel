@@ -80,6 +80,49 @@ def _target_label(record: models.DnsRecord) -> str:
     return "未绑定"
 
 
+def _region_of_instance(db: Session, tenant_id: int, instance_id: str) -> str | None:
+    """实例所在地域：从保活/换班/均衡的行配置里找（行建好时存了地域）。
+
+    找不到行（实例未进任何流程）返回 None，调用方回落到租户默认地域。
+    """
+    row = (
+        db.query(models.Keepalive)
+        .filter(models.Keepalive.tenant_id == tenant_id,
+                models.Keepalive.instance_id == instance_id)
+        .first()
+    )
+    if row is not None:
+        return row.region_id
+    row = (
+        db.query(models.ShiftMember)
+        .join(models.ShiftGroup, models.ShiftMember.group_id == models.ShiftGroup.id)
+        .filter(models.ShiftGroup.tenant_id == tenant_id,
+                models.ShiftMember.instance_id == instance_id)
+        .first()
+    )
+    if row is not None:
+        return row.region_id
+    row = (
+        db.query(models.BalanceMember)
+        .filter(models.BalanceMember.tenant_id == tenant_id,
+                models.BalanceMember.instance_id == instance_id)
+        .first()
+    )
+    if row is not None:
+        return row.region_id
+    return None
+
+
+def _member_region(db: Session, model, group_id: int, instance_id: str) -> str | None:
+    """组内成员所在地域（成员行建好时存了地域），找不到返回 None。"""
+    row = (
+        db.query(model)
+        .filter(model.group_id == group_id, model.instance_id == instance_id)
+        .first()
+    )
+    return getattr(row, "region_id", None) if row is not None else None
+
+
 def resolve_expected_ip(db: Session, record: models.DnsRecord, provider=None) -> tuple[str | None, str]:
     """解析记录绑定目标的期望 IP。(ip, 原因说明），拿不到返回 (None, 原因）。
 
@@ -113,7 +156,9 @@ def resolve_expected_ip(db: Session, record: models.DnsRecord, provider=None) ->
             return None, "绑定目标只支持阿里云实例"
         try:
             provider = provider or get_provider(tenant)
-            inst = provider.get_instance(running_id)
+            inst = provider.get_instance(
+                running_id,
+                region_id=_member_region(db, models.BalanceMember, group_id, running_id))
         except ProviderError as exc:
             return None, f"在跑实例查询失败：{exc.message}"
         except Exception as exc:  # noqa: BLE001 provider 初始化等异常也只当跳过
@@ -145,7 +190,9 @@ def resolve_expected_ip(db: Session, record: models.DnsRecord, provider=None) ->
             return None, reason or "换班组无当班实例"
         try:
             provider = provider or get_provider(tenant)
-            inst = provider.get_instance(duty_id)
+            inst = provider.get_instance(
+                duty_id,
+                region_id=_member_region(db, models.ShiftMember, group_id, duty_id))
         except ProviderError as exc:
             return None, f"当班实例查询失败：{exc.message}"
         except Exception as exc:  # noqa: BLE001 provider 初始化等异常也只当跳过
@@ -164,7 +211,9 @@ def resolve_expected_ip(db: Session, record: models.DnsRecord, provider=None) ->
         return None, "绑定目标只支持阿里云实例"
     try:
         provider = provider or get_provider(tenant)
-        inst = provider.get_instance(record.target_id)
+        inst = provider.get_instance(
+            record.target_id,
+            region_id=_region_of_instance(db, tenant.id, record.target_id))
     except ProviderError as exc:
         return None, f"实例查询失败：{exc.message}"
     except Exception as exc:  # noqa: BLE001 provider 初始化等异常也只当跳过

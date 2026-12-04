@@ -225,14 +225,15 @@ class AliyunProvider(CloudProvider):
             params["StoppedMode"] = "StopCharging"  # 停机不收费（按量实例）
         self._ecs(mapping[action], params, region=region)
 
-    def stop_instance_with_fallback(self, instance_id: str) -> str:
+    def stop_instance_with_fallback(self, instance_id: str, region_id: str | None = None) -> str:
         """流量保护等自动化停机用：节省停机优先，失败退化普通停机。
 
         本地盘 / 包年包月等规格不支持节省停机，硬发会直接报错把流程卡死，
         退化成普通停机至少能停下来。返回实际生效的模式（StopCharging / Stop）。
+        region_id 不传时用租户默认地域。
         """
         self.require(Capability.INSTANCES)
-        region = self.credentials.get("region_id") or ""
+        region = region_id or self.credentials.get("region_id") or ""
         try:
             self._ecs("StopInstance",
                       {"RegionId": region, "InstanceId": instance_id, "StoppedMode": "StopCharging"},
@@ -246,9 +247,9 @@ class AliyunProvider(CloudProvider):
             return "Stop"
 
     # ---------------- 镜像管理 ----------------
-    def list_images(self) -> list[dict]:
+    def list_images(self, region_id: str | None = None) -> list[dict]:
         self.require(Capability.IMAGES)
-        region = self.credentials.get("region_id") or ""
+        region = region_id or self.credentials.get("region_id") or ""
         items: list[dict] = []
         page, size = 1, 50
         while True:
@@ -305,9 +306,9 @@ class AliyunProvider(CloudProvider):
         return out
 
     def create_image(self, instance_id: str | None = None, snapshot_id: str | None = None,
-                     name: str = "", description: str = "") -> dict:
+                     name: str = "", description: str = "", region_id: str | None = None) -> dict:
         self.require(Capability.IMAGES)
-        region = self.credentials.get("region_id") or ""
+        region = region_id or self.credentials.get("region_id") or ""
         params: dict = {"RegionId": region, "ImageName": name or f"panel-image-{instance_id or snapshot_id}"}
         if description:
             params["Description"] = description
@@ -320,9 +321,9 @@ class AliyunProvider(CloudProvider):
         resp = self._ecs("CreateImage", params, region=region)
         return {"image_id": resp.get("ImageId", "")}
 
-    def delete_image(self, image_id: str) -> None:
+    def delete_image(self, image_id: str, region_id: str | None = None) -> None:
         self.require(Capability.IMAGES)
-        region = self.credentials.get("region_id") or ""
+        region = region_id or self.credentials.get("region_id") or ""
         self._ecs("DeleteImage", {"RegionId": region, "ImageId": image_id}, region=region)
 
     # ---------------- 费用（BSS） ----------------
