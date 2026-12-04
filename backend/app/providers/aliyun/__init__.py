@@ -222,6 +222,26 @@ class AliyunProvider(CloudProvider):
             params["StoppedMode"] = "StopCharging"  # 停机不收费（按量实例）
         self._ecs(mapping[action], params, region=region)
 
+    def stop_instance_with_fallback(self, instance_id: str) -> str:
+        """流量保护等自动化停机用：节省停机优先，失败退化普通停机。
+
+        本地盘 / 包年包月等规格不支持节省停机，硬发会直接报错把流程卡死，
+        退化成普通停机至少能停下来。返回实际生效的模式（StopCharging / Stop）。
+        """
+        self.require(Capability.INSTANCES)
+        region = self.credentials.get("region_id") or ""
+        try:
+            self._ecs("StopInstance",
+                      {"RegionId": region, "InstanceId": instance_id, "StoppedMode": "StopCharging"},
+                      region=region)
+            return "StopCharging"
+        except ProviderError:
+            log.warning("节省停机失败，退化为普通停机 instance_id=%s", instance_id)
+            self._ecs("StopInstance",
+                      {"RegionId": region, "InstanceId": instance_id, "StoppedMode": "Stop"},
+                      region=region)
+            return "Stop"
+
     # ---------------- 镜像管理 ----------------
     def list_images(self) -> list[dict]:
         self.require(Capability.IMAGES)
