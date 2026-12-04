@@ -539,7 +539,7 @@ def _settle(db: Session, tenant: models.Tenant, group: models.ShiftGroup,
         if inst is None or inst.status != ProviderStatus.RUNNING:
             continue
         try:
-            provider.stop_instance_with_fallback(member.instance_id)
+            provider.stop_instance_with_fallback(member.instance_id, region_id=member.region_id)
             stopped.append(member.instance_name or member.instance_id)
         except ProviderError as exc:
             stop_failed.append(member.instance_name or member.instance_id)
@@ -648,7 +648,7 @@ def _drive_one(db: Session, tenant: models.Tenant, group: models.ShiftGroup,
                 return "dead"
             return "waiting_dead"
         try:
-            provider.power_instance(cand.instance_id, PowerAction.START)
+            provider.power_instance(cand.instance_id, PowerAction.START, region_id=cand.region_id)
         except ProviderError as exc:
             run.start_attempts += 1
             if run.first_attempt_at is None:
@@ -754,6 +754,26 @@ def _reconcile_group(db: Session, tenant: models.Tenant, group: models.ShiftGrou
         "组内无可用成员（全部超限 / 起不来 / 不存在）", datetime.now())
 
 
+def _list_instances_by_regions(provider, regions) -> dict:
+    """按成员涉及的地域分别拉实例列表后合并（成员可能在非默认地域）。
+
+    regions 含 None 时走租户默认地域；个别地域拉取失败只记日志、用其余地域
+    的结果继续；全部地域都失败时抛 ProviderError（调用方按整轮跳过处理）。
+    """
+    out: dict = {}
+    errors: list[str] = []
+    for region in dict.fromkeys(regions):
+        try:
+            for inst in provider.list_instances(region_id=region):
+                out.setdefault(inst.id, inst)
+        except ProviderError as exc:
+            errors.append(str(exc.message))
+            log.warning("CDT 换班：实例列表查询失败 region=%s: %s", region, exc.message)
+    if not out and errors:
+        raise ProviderError(3104, f"实例列表查询失败：{errors[0]}", 502)
+    return out
+
+
 def run_shift_for_tenant(tenant_id: int) -> dict:
     """单租户一轮换班检查（同步函数，worker 经 to_thread 调用）。
 
@@ -779,8 +799,15 @@ def run_shift_for_tenant(tenant_id: int) -> dict:
         )
         if not groups:
             return {"tenant_id": tenant_id, "checked": 0}
+        member_regions = [
+            m.region_id
+            for m in db.query(models.ShiftMember.region_id)
+            .filter(models.ShiftMember.group_id.in_([g.id for g in groups]))
+            .all()
+            if m.region_id
+        ]
         try:
-            instances = {inst.id: inst for inst in provider.list_instances()}
+            instances = _list_instances_by_regions(provider, [None, *member_regions])
         except ProviderError as exc:
             log.warning("CDT 换班：实例列表查询失败 tenant_id=%s: %s", tenant_id, exc.message)
             return {"tenant_id": tenant_id, "skipped": exc.message}
@@ -826,6 +853,7 @@ def _member_dict(member: models.ShiftMember, inst, over_limit: bool) -> dict:
         "group_id": member.group_id,
         "instance_id": member.instance_id,
         "instance_name": member.instance_name or (inst.name if inst else member.instance_id),
+        "region_id": member.region_id,
         "hours": member.hours,
         "days": member.days,
         "start_time": member.start_time,
@@ -841,7 +869,26 @@ def shift_groups_status(db: Session, tenant: models.Tenant) -> list[dict]:
     """换班组状态总览：每组配实时实例状态 + 当前当班 + 下一班时间 + 进行中班次。"""
     try:
         provider = get_provider(tenant)
-        instances = {inst.id: inst for inst in provider.list_instances()}
+    except ProviderError:
+        provider = None
+    groups = (
+        db.query(models.ShiftGroup)
+        .filter(models.ShiftGroup.tenant_id == tenant.id)
+        .order_by(models.ShiftGroup.id.asc())
+        .all()
+    )
+    try:
+        member_regions = [
+            m.region_id
+            for m in db.query(models.ShiftMember.region_id)
+            .filter(models.ShiftMember.group_id.in_([g.id for g in groups]))
+            .all()
+            if m.region_id
+        ]
+        instances = (
+            _list_instances_by_regions(provider, [None, *member_regions])
+            if provider is not None else {}
+        )
     except ProviderError:
         instances = {}
     protections = {
@@ -849,12 +896,6 @@ def shift_groups_status(db: Session, tenant: models.Tenant) -> list[dict]:
         for r in db.query(models.CdtProtection)
         .filter(models.CdtProtection.tenant_id == tenant.id).all()
     }
-    groups = (
-        db.query(models.ShiftGroup)
-        .filter(models.ShiftGroup.tenant_id == tenant.id)
-        .order_by(models.ShiftGroup.id.asc())
-        .all()
-    )
     now_sh = datetime.now(_SHANGHAI)
     out = []
     for group in groups:

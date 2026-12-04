@@ -187,6 +187,12 @@ def _load_context(db: Session, group: models.BalanceGroup):
     """
     members = active_members(db, group.id)
     tenant_ids = {m.tenant_id for m in members} | {group.tenant_id}
+    # 成员可能在非默认地域：每租户按涉及的地域分别拉列表后合并。
+    regions_by_tenant: dict[int, list[str | None]] = {}
+    for m in members:
+        regions_by_tenant.setdefault(m.tenant_id, [])
+        if m.region_id and m.region_id not in regions_by_tenant[m.tenant_id]:
+            regions_by_tenant[m.tenant_id].append(m.region_id)
     providers: dict = {}
     instances: dict[int, dict] = {}
     tenants: dict[int, models.Tenant] = {}
@@ -199,7 +205,15 @@ def _load_context(db: Session, group: models.BalanceGroup):
         try:
             provider = get_provider(tenant)
             providers[tid] = provider
-            instances[tid] = {inst.id: inst for inst in provider.list_instances()}
+            merged: dict = {}
+            for region in [None, *regions_by_tenant.get(tid, [])]:
+                try:
+                    for inst in provider.list_instances(region_id=region):
+                        merged.setdefault(inst.id, inst)
+                except ProviderError as exc:
+                    log.warning("CDT 均衡：实例列表查询失败 tenant_id=%s region=%s: %s",
+                                tid, region, exc.message)
+            instances[tid] = merged
         except ProviderError as exc:
             log.warning("CDT 均衡：租户 provider 初始化失败 tenant_id=%s: %s", tid, exc.message)
             instances[tid] = {}
@@ -388,7 +402,7 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
             db.flush()
             return "error"
         try:
-            provider.power_instance(target_id, PowerAction.START)
+            provider.power_instance(target_id, PowerAction.START, region_id=target.region_id)
         except ProviderError as exc:
             run.start_attempts += 1
             db.flush()
@@ -439,7 +453,7 @@ def _settle_switch(db: Session, tenant: models.Tenant, group: models.BalanceGrou
             stop_failed.append(member.instance_name or member.instance_id)
             continue
         try:
-            provider.stop_instance_with_fallback(member.instance_id)
+            provider.stop_instance_with_fallback(member.instance_id, region_id=member.region_id)
             stopped.append(member.instance_name or member.instance_id)
         except ProviderError as exc:
             stop_failed.append(member.instance_name or member.instance_id)
@@ -609,7 +623,7 @@ def _evaluate(db: Session, owner: models.Tenant, group: models.BalanceGroup,
             if provider is None:
                 continue
             try:
-                provider.stop_instance_with_fallback(extra.instance_id)
+                provider.stop_instance_with_fallback(extra.instance_id, region_id=extra.region_id)
                 write_log(db, None, "aliyun.cdt_balance_extra_stop",
                           f"CDT 流量均衡：{group.name} 组内多台在跑，已停掉 "
                           f"{extra.instance_name or extra.instance_id}，仅保留 "
@@ -756,6 +770,7 @@ def _member_dict(member: models.BalanceMember, inst, traffic: dict,
         "tenant_id": member.tenant_id,
         "instance_id": member.instance_id,
         "instance_name": member.instance_name or (inst.name if inst else member.instance_id),
+        "region_id": member.region_id,
         "position": member.position,
         "enabled": bool(member.enabled),
         "instance_status": inst.status.value if inst is not None else None,
