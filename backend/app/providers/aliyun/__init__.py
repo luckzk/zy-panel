@@ -808,23 +808,28 @@ class AliyunProvider(CloudProvider):
         end = datetime.now(timezone.utc)
         start = end - timedelta(hours=max(1, min(hours, 72)))
         fmt = "%Y-%m-%dT%H:%M:%SZ"
+        # 注意：返回给前端的 metric 字段保持旧 code（internet_in 等，前端按
+        # code 查图），实际向 CMS 查的名字必须是 acs_ecs_dashboard 里真实
+        # 存在的 PascalCase 名；旧的小写名（internet_in/intranet_in/cpu_total）
+        # CMS 直接 400 "metric is not exist"，四张网卡图全灭、CPU 也没数据。
+        # 已用 DescribeMetricMetaList + 真实例逐项验过：Rate 系列 6 点全有。
         metrics = [
-            ("cpu_total", "CPU 使用率", "%"),
-            ("memory_usedutilization", "内存使用率", "%"),
-            ("intranet_in", "内网入带宽", "bit/s"),
-            ("intranet_out", "内网出带宽", "bit/s"),
-            ("internet_in", "公网入带宽", "bit/s"),
-            ("internet_out", "公网出带宽", "bit/s"),
+            ("cpu_total", "CPUUtilization", "CPU 使用率", "%"),
+            ("memory_usedutilization", "memory_usedutilization", "内存使用率", "%"),
+            ("intranet_in", "IntranetInRate", "内网入带宽", "bit/s"),
+            ("intranet_out", "IntranetOutRate", "内网出带宽", "bit/s"),
+            ("internet_in", "InternetInRate", "公网入带宽", "bit/s"),
+            ("internet_out", "InternetOutRate", "公网出带宽", "bit/s"),
         ]
         charts = []
-        for metric, title, _unit in metrics:
+        for code, cms_metric, title, _unit in metrics:
             try:
                 points = [{"time": t, "value": v}
-                          for t, v in self._cms_metric(client, region, instance_id, metric, start, end, fmt)]
-                charts.append({"metric": metric, "title": title, "points": points})
+                          for t, v in self._cms_metric(client, region, instance_id, cms_metric, start, end, fmt)]
+                charts.append({"metric": code, "title": title, "points": points})
             except Exception as exc:
-                log.warning("阿里云指标 %s 查询失败: %s", metric, exc)
-                charts.append({"metric": metric, "title": title, "points": [],
+                log.warning("阿里云指标 %s 查询失败: %s", code, exc)
+                charts.append({"metric": code, "title": title, "points": [],
                                "error": str(exc)[:150]})
         return charts
 
@@ -1265,7 +1270,7 @@ class AliyunProvider(CloudProvider):
         latest_time = ""
         for inst in instances:
             try:
-                charts = self.get_instance_metrics(inst.id, hours)
+                charts = self.get_instance_metrics(inst.id, hours, region_id=region_id)
             except Exception as exc:
                 log.warning("阿里云实例 %s 指标聚合跳过: %s", inst.id, exc)
                 continue
