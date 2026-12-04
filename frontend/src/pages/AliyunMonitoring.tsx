@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Card, Col, Empty, Row, Select, Space, Spin, Statistic } from 'antd';
+import { Alert, Button, Card, Col, Empty, Progress, Row, Select, Space, Spin, Statistic } from 'antd';
 import { ArrowDownOutlined, ArrowUpOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { EChartsOption } from 'echarts';
 import Chart from '../components/Chart';
 import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
-import { getAliMonitoringOverview, type AliMonitoringOverview } from '../api/aliyun';
+import { getAliCdtTraffic, getAliMonitoringOverview, type AliCdtTraffic, type AliMonitoringOverview } from '../api/aliyun';
 
 const HOURS_OPTIONS = [
   { label: '近 1 小时', value: 1 },
@@ -40,6 +40,9 @@ export default function AliyunMonitoring() {
   const [data, setData] = useState<AliMonitoringOverview | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [cdt, setCdt] = useState<AliCdtTraffic | null>(null);
+  const [cdtLoading, setCdtLoading] = useState(false);
+  const [cdtError, setCdtError] = useState('');
 
   // 阿里云租户列表
   useEffect(() => {
@@ -78,6 +81,25 @@ export default function AliyunMonitoring() {
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  // CDT 流量（定时采样最新值，与 CMS 曲线独立加载，失败不挡主视图）
+  const fetchCdt = useCallback(async () => {
+    if (!tenantId) return;
+    setCdtLoading(true);
+    try {
+      setCdt(await getAliCdtTraffic(tenantId));
+      setCdtError('');
+    } catch {
+      setCdt(null);
+      setCdtError('CDT 流量请求失败，请稍后重试');
+    } finally {
+      setCdtLoading(false);
+    }
+  }, [tenantId]);
+
+  useEffect(() => {
+    fetchCdt();
+  }, [fetchCdt]);
 
   const instances = data?.instances ?? [];
   const selected = useMemo(
@@ -190,7 +212,7 @@ export default function AliyunMonitoring() {
             onChange={setSelectedIds}
             options={instances.map((i) => ({ label: i.instance_name || i.instance_id, value: i.instance_id }))}
           />
-          <Button icon={<ReloadOutlined />} onClick={fetchData} loading={loading}>
+          <Button icon={<ReloadOutlined />} onClick={() => { fetchData(); fetchCdt(); }} loading={loading}>
             刷新
           </Button>
         </Space>
@@ -202,6 +224,46 @@ export default function AliyunMonitoring() {
         </Card>
       ) : (
         <Spin spinning={loading}>
+          <Card title="CDT 流量（当月累计 · 定时采样）" style={{ marginBottom: 16 }} extra={<Button size="small" icon={<ReloadOutlined />} onClick={fetchCdt} loading={cdtLoading}>刷新</Button>}>
+            {cdtLoading && !cdt ? (
+              <Spin />
+            ) : cdtError ? (
+              <Alert type="error" showIcon message={cdtError} />
+            ) : !cdt || !cdt.available ? (
+              <Alert
+                type={cdt?.error_kind === 'permission' ? 'warning' : 'info'}
+                showIcon
+                message={
+                  cdt?.error_kind === 'permission'
+                    ? 'CDT 流量读不到：账号缺少 AliyunCDTReadOnlyAccess 权限，请给该 AK 授权后等待下次采样'
+                    : '暂无 CDT 流量数据'
+                }
+                description={cdt?.error ?? '定时采样每 5 分钟执行一次，请稍后刷新'}
+              />
+            ) : (
+              <>
+                <Row gutter={16} align="middle">
+                  <Col xs={24} sm={8}>
+                    <Statistic title={`已用流量（${cdt.pool_label}流量包）`} value={cdt.used_gb ?? 0} suffix="GB" precision={2} />
+                  </Col>
+                  <Col xs={24} sm={8}>
+                    <Statistic title="月度配额" value={cdt.quota_gb} suffix="GB" precision={0} />
+                  </Col>
+                  <Col xs={24} sm={8}>
+                    <div style={{ color: 'rgba(0,0,0,0.45)', fontSize: 14, marginBottom: 4 }}>采样时间</div>
+                    <div>{cdt.sampled_at ? fmtTime(cdt.sampled_at) : '-'}</div>
+                  </Col>
+                </Row>
+                <Progress
+                  percent={Math.min(cdt.used_pct ?? 0, 100)}
+                  status={(cdt.used_pct ?? 0) >= 100 ? 'exception' : 'active'}
+                  format={(p) => `${p?.toFixed(1)}%`}
+                  style={{ marginTop: 12 }}
+                />
+              </>
+            )}
+          </Card>
+
           <Row gutter={16} style={{ marginBottom: 16 }}>
             <Col xs={24} sm={6}>
               <Card>

@@ -1,6 +1,6 @@
 # 接口文档（API 参考）
 
-> 统计时间：2026-11-13；后端 `0.4.18`；共 **243** 个 HTTP 接口 + 3 个 WebSocket 通道。
+> 统计时间：2026-12-04；后端 `0.4.21`；共 **244** 个 HTTP 接口 + 3 个 WebSocket 通道。
 > 本文档按后端路由代码生成，实时交互式文档见运行中的面板 `http://localhost:8818/docs`（Swagger，以代码为准）。
 
 ## 通用约定
@@ -366,6 +366,7 @@
 | GET | /api/v1/aliyun/rds/instances/{db_id}/databases | RDS 实例数据库列表 |
 | GET | /api/v1/aliyun/rds/instances/{db_id}/accounts | RDS 实例账号列表 |
 | GET | /api/v1/aliyun/monitoring/overview | 全局流量监控聚合（多实例带宽总览） |
+| GET | /api/v1/aliyun/cdt-traffic | CDT 流量（当月累计，定时采样最新值，只读） |
 | POST | /api/v1/aliyun/instances | 新建按量付费实例 |
 
 > 注意：`GET /api/v1/aliyun/vswitches` 在代码中有两个同名同路径的处理器（分别按 `zone_id` 和 `vpc_id` 过滤），FastAPI 按注册顺序匹配，实际生效的始终是第一个（`zone_id` 版），`vpc_id` 版目前走不到，建议合并为一个处理器。

@@ -539,6 +539,27 @@ export async function getAliMonitoringOverview(tenantId: number, regionId?: stri
   return resp.data as AliMonitoringOverview;
 }
 
+/* ---------------- CDT 流量 ---------------- */
+export interface AliCdtTraffic {
+  tenant_id: number;
+  pool: string;
+  pool_label: string;
+  /** 读数不可用时为 null（绝不用 0 冒充） */
+  used_gb: number | null;
+  quota_gb: number;
+  used_pct: number | null;
+  available: boolean;
+  error: string | null;
+  /** permission / api / config / no_data */
+  error_kind: string | null;
+  sampled_at: string | null;
+}
+
+export async function getAliCdtTraffic(tenantId: number): Promise<AliCdtTraffic> {
+  const resp = await api.get('/api/v1/aliyun/cdt-traffic', { params: { tenant_id: tenantId } });
+  return resp.data as AliCdtTraffic;
+}
+
 /* ---------------- 新建实例（按量付费） ---------------- */
 export interface AliInstanceCreateInput {
   region_id: string;
