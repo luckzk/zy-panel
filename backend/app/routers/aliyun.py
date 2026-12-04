@@ -1430,6 +1430,753 @@ def set_cdt_threshold(body: CdtThresholdIn, _user: models.User = Depends(get_cur
     })
 
 
+# ---------------- CDT 单机保活 ----------------
+class KeepaliveIn(BaseModel):
+    tenant_id: int
+    instance_id: str
+    start_time: str | None = None  # HH:MM，每天时段开始；不填 = 不限时段
+    end_time: str | None = None  # HH:MM，每天时段结束；不填 = 不限时段
+    start_day: int | None = None  # 每月几号开始；不填 = 不限日期
+    end_day: int | None = None  # 每月几号结束；不填 = 不限日期
+    enabled: bool | None = None
+
+
+@router.get("/keepalives", summary="CDT 单机保活列表（含实时状态，只读）")
+def list_keepalives(
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """返回该租户全部保活配置，每行配实时实例状态 + 窗口判定 + 超限暂缓标记。"""
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    try:
+        from ..services import cdt_keepalive_service
+        return ok(cdt_keepalive_service.keepalive_status(db, tenant))
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    except Exception:
+        log.exception("CDT 保活列表查询未知异常 tenant_id=%s", tenant_id)
+        return err(3100, "查询失败", status=500)
+
+
+@router.post("/keepalives", summary="新建 CDT 单机保活")
+def create_keepalive(body: KeepaliveIn, _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tenant = db.get(models.Tenant, body.tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    if not body.instance_id.strip():
+        return err(3002, "instance_id 不能为空", status=400)
+    from ..services import cdt_keepalive_service
+    win_err = cdt_keepalive_service.validate_window(
+        body.start_time, body.end_time, body.start_day, body.end_day)
+    if win_err:
+        return err(3002, win_err, status=400)
+    exists = (
+        db.query(models.Keepalive)
+        .filter(models.Keepalive.tenant_id == body.tenant_id,
+                models.Keepalive.instance_id == body.instance_id)
+        .first()
+    )
+    if exists:
+        return err(3002, "该实例已在保活列表中，请勿重复添加", status=400)
+    if cdt_keepalive_service.instance_in_group(db, body.tenant_id, body.instance_id):
+        return err(3002, "该实例已被换班组/均衡组接管，不能同时加入单机保活", status=400)
+    try:
+        provider = get_provider(tenant)
+        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    row = models.Keepalive(
+        tenant_id=body.tenant_id, instance_id=body.instance_id,
+        instance_name=inst.name, enabled=True if body.enabled is None else body.enabled,
+        start_time=body.start_time or None, end_time=body.end_time or None,
+        start_day=body.start_day, end_day=body.end_day,
+    )
+    db.add(row)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_keepalive_create",
+              f"CDT 单机保活：为 {inst.name}（{body.instance_id}）创建保活"
+              f"{'（已启用）' if row.enabled else '（已停用）'}")
+    return ok({"id": row.id, "tenant_id": row.tenant_id, "instance_id": row.instance_id,
+               "instance_name": row.instance_name, "enabled": bool(row.enabled)})
+
+
+@router.put("/keepalives/{keepalive_id}", summary="更新 CDT 单机保活（窗口/启用开关）")
+def update_keepalive(keepalive_id: int, body: KeepaliveIn,
+                     _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(models.Keepalive, keepalive_id)
+    if row is None:
+        return err(3004, "保活配置不存在", status=404)
+    if body.tenant_id != row.tenant_id:
+        return err(3002, "tenant_id 与保活配置不符", status=400)
+    from ..services import cdt_keepalive_service
+    win_err = cdt_keepalive_service.validate_window(
+        body.start_time, body.end_time, body.start_day, body.end_day)
+    if win_err:
+        return err(3002, win_err, status=400)
+    old_enabled = bool(row.enabled)
+    row.start_time = body.start_time or None
+    row.end_time = body.end_time or None
+    row.start_day = body.start_day
+    row.end_day = body.end_day
+    if body.enabled is not None:
+        row.enabled = body.enabled
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_keepalive_update",
+              f"CDT 单机保活：{row.instance_name}（{row.instance_id}）配置已更新"
+              f"{'，保活已启用' if row.enabled and not old_enabled else ''}"
+              f"{'，保活已停用' if old_enabled and not row.enabled else ''}")
+    return ok({"id": row.id, "enabled": bool(row.enabled)})
+
+
+@router.delete("/keepalives/{keepalive_id}", summary="删除 CDT 单机保活")
+def delete_keepalive(keepalive_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                     _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = db.get(models.Keepalive, keepalive_id)
+    if row is None:
+        return err(3004, "保活配置不存在", status=404)
+    if row.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与保活配置不符", status=400)
+    name, iid = row.instance_name, row.instance_id
+    db.delete(row)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_keepalive_delete",
+              f"CDT 单机保活：已删除 {name}（{iid}）的保活配置，实例本身不受影响")
+    return ok({"deleted": True})
+
+
+# ---------------- CDT 联合换班（Batch 5） ----------------
+class ShiftGroupIn(BaseModel):
+    tenant_id: int
+    name: str = ""
+    rotation_mode: str = "hours"
+    anchor_at: int | None = None
+    enabled: bool | None = None
+
+
+class ShiftMemberIn(BaseModel):
+    tenant_id: int
+    instance_id: str
+    hours: float | None = None
+    days: int | None = None
+    start_time: str | None = None
+    position: int | None = None
+    enabled: bool | None = None
+
+
+class ManualShiftIn(BaseModel):
+    tenant_id: int
+    target_instance_id: str | None = None
+
+
+def _check_member_exclusive(db: Session, tenant_id: int, instance_id: str,
+                            exclude_group_id: int | None = None,
+                            kind_label: str = "换班组",
+                            exclude_balance_group_id: int | None = None) -> str | None:
+    """互斥校验：一台实例最多只属于一个流程（保活 / 一个换班组 / 一个均衡组）。
+
+    kind_label 是调用方流程的名字（换班组 / 均衡组），只用于错误文案。
+    返回错误文案（通过返回 None）。
+    """
+    ka = (
+        db.query(models.Keepalive)
+        .filter(models.Keepalive.tenant_id == tenant_id,
+                models.Keepalive.instance_id == instance_id,
+                models.Keepalive.enabled.is_(True))
+        .first()
+    )
+    if ka is not None:
+        return f"该实例已在单机保活中（已启用），不能同时加入{kind_label}"
+    q = (
+        db.query(models.ShiftMember)
+        .join(models.ShiftGroup, models.ShiftMember.group_id == models.ShiftGroup.id)
+        .filter(models.ShiftGroup.tenant_id == tenant_id,
+                models.ShiftGroup.enabled.is_(True),
+                models.ShiftMember.instance_id == instance_id,
+                models.ShiftMember.enabled.is_(True))
+    )
+    if exclude_group_id is not None:
+        q = q.filter(models.ShiftGroup.id != exclude_group_id)
+    other = q.first()
+    if other is not None:
+        return f"该实例已被一个换班组接管，不能同时加入{kind_label}"
+    # 均衡组（Batch 6）：成员的 tenant_id 就是实例所属账号，按它匹配。
+    bq = (
+        db.query(models.BalanceMember)
+        .join(models.BalanceGroup, models.BalanceMember.group_id == models.BalanceGroup.id)
+        .filter(models.BalanceMember.tenant_id == tenant_id,
+                models.BalanceGroup.enabled.is_(True),
+                models.BalanceMember.instance_id == instance_id,
+                models.BalanceMember.enabled.is_(True))
+    )
+    if exclude_balance_group_id is not None:
+        bq = bq.filter(models.BalanceGroup.id != exclude_balance_group_id)
+    other_b = bq.first()
+    if other_b is not None:
+        return f"该实例已被一个均衡组接管，不能同时加入{kind_label}"
+    return None
+
+
+@router.get("/shift-groups", summary="CDT 联合换班组列表（含实时状态，只读）")
+def list_shift_groups(
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """返回该租户全部换班组，每组配成员实时状态 + 当前当班 + 下一班时间 + 熔断标记。"""
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    try:
+        from ..services import cdt_shift_service
+        return ok(cdt_shift_service.shift_groups_status(db, tenant))
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    except Exception:
+        log.exception("CDT 换班组列表查询未知异常 tenant_id=%s", tenant_id)
+        return err(3100, "查询失败", status=500)
+
+
+@router.post("/shift-groups", summary="新建 CDT 联合换班组")
+def create_shift_group(body: ShiftGroupIn, _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tenant = db.get(models.Tenant, body.tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    if not body.name.strip():
+        return err(3002, "换班组名称不能为空", status=400)
+    from ..services import cdt_shift_service
+    mode_err = cdt_shift_service.validate_group(body.rotation_mode)
+    if mode_err:
+        return err(3002, mode_err, status=400)
+    if body.anchor_at is not None and body.anchor_at <= 0:
+        return err(3002, "anchor_at 须为正整数时间戳", status=400)
+    group = models.ShiftGroup(
+        tenant_id=body.tenant_id, name=body.name.strip(),
+        rotation_mode=body.rotation_mode, anchor_at=body.anchor_at,
+        enabled=True if body.enabled is None else body.enabled,
+    )
+    db.add(group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_group_create",
+              f"CDT 联合换班：新建换班组 {group.name}（{cdt_shift_service.ROTATION_MODE_LABELS[body.rotation_mode]}）"
+              f"{'（已启用）' if group.enabled else '（已停用）'}")
+    return ok({"id": group.id, "tenant_id": group.tenant_id, "name": group.name,
+               "rotation_mode": group.rotation_mode, "enabled": bool(group.enabled)})
+
+
+@router.put("/shift-groups/{group_id}", summary="更新 CDT 联合换班组（名称/模式/启用开关）")
+def update_shift_group(group_id: int, body: ShiftGroupIn,
+                       _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    if not body.name.strip():
+        return err(3002, "换班组名称不能为空", status=400)
+    from ..services import cdt_shift_service
+    mode_err = cdt_shift_service.validate_group(body.rotation_mode)
+    if mode_err:
+        return err(3002, mode_err, status=400)
+    old_enabled = bool(group.enabled)
+    old_mode = group.rotation_mode
+    group.name = body.name.strip()
+    group.rotation_mode = body.rotation_mode
+    if body.anchor_at is not None:
+        group.anchor_at = body.anchor_at
+    if body.enabled is not None:
+        group.enabled = body.enabled
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_group_update",
+              f"CDT 联合换班：{group.name} 配置已更新"
+              + (f"，轮换模式由 {old_mode} 改为 {group.rotation_mode}" if old_mode != group.rotation_mode else "")
+              + (f"，换班已启用" if group.enabled and not old_enabled else "")
+              + (f"，换班已停用" if old_enabled and not group.enabled else ""))
+    return ok({"id": group.id, "enabled": bool(group.enabled)})
+
+
+@router.delete("/shift-groups/{group_id}", summary="删除 CDT 联合换班组（成员与班次记录一并删除）")
+def delete_shift_group(group_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                       _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    name = group.name
+    db.delete(group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_group_delete",
+              f"CDT 联合换班：已删除换班组 {name}（成员与班次记录一并删除，实例本身不受影响）")
+    return ok({"deleted": True})
+
+
+@router.post("/shift-groups/{group_id}/members", summary="向换班组添加成员")
+def add_shift_member(group_id: int, body: ShiftMemberIn,
+                     _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    tenant = db.get(models.Tenant, body.tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if not body.instance_id.strip():
+        return err(3002, "instance_id 不能为空", status=400)
+    from ..services import cdt_shift_service
+    cred_err = cdt_shift_service.validate_member_for_mode(
+        group.rotation_mode, body.hours, body.days, body.start_time)
+    if cred_err:
+        return err(3002, cred_err, status=400)
+    exists = (
+        db.query(models.ShiftMember)
+        .filter(models.ShiftMember.group_id == group_id,
+                models.ShiftMember.instance_id == body.instance_id)
+        .first()
+    )
+    if exists:
+        return err(3002, "该实例已在本组中，请勿重复添加", status=400)
+    exclusive_err = _check_member_exclusive(db, body.tenant_id, body.instance_id,
+                                            exclude_group_id=group_id)
+    if exclusive_err:
+        return err(3002, exclusive_err, status=400)
+    if group.rotation_mode == "timetable":
+        clash = (
+            db.query(models.ShiftMember)
+            .filter(models.ShiftMember.group_id == group_id,
+                    models.ShiftMember.start_time == body.start_time)
+            .first()
+        )
+        if clash:
+            return err(3002, f"上班时刻 {body.start_time} 已被组内另一成员占用", status=400)
+    try:
+        provider = get_provider(tenant)
+        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    max_pos = (
+        db.query(models.ShiftMember.position)
+        .filter(models.ShiftMember.group_id == group_id)
+        .order_by(models.ShiftMember.position.desc())
+        .first()
+    )
+    member = models.ShiftMember(
+        group_id=group_id, instance_id=body.instance_id, instance_name=inst.name,
+        hours=body.hours if body.hours is not None else 12.0,
+        days=body.days if body.days is not None else 10,
+        start_time=body.start_time or None,
+        position=body.position if body.position is not None else (max_pos[0] + 1 if max_pos else 0),
+        enabled=True if body.enabled is None else body.enabled,
+    )
+    db.add(member)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_member_add",
+              f"CDT 联合换班：{inst.name}（{body.instance_id}）已加入换班组 {group.name}")
+    return ok({"id": member.id, "group_id": group_id, "instance_id": member.instance_id,
+               "instance_name": member.instance_name, "enabled": bool(member.enabled)})
+
+
+@router.put("/shift-groups/{group_id}/members/{member_id}", summary="更新换班组成员（排班凭据/顺序/启用开关）")
+def update_shift_member(group_id: int, member_id: int, body: ShiftMemberIn,
+                        _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    member = db.get(models.ShiftMember, member_id)
+    if member is None or member.group_id != group_id:
+        return err(3004, "换班组成员不存在", status=404)
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    from ..services import cdt_shift_service
+    cred_err = cdt_shift_service.validate_member_for_mode(
+        group.rotation_mode, body.hours, body.days, body.start_time)
+    if cred_err:
+        return err(3002, cred_err, status=400)
+    if group.rotation_mode == "timetable" and body.start_time:
+        clash = (
+            db.query(models.ShiftMember)
+            .filter(models.ShiftMember.group_id == group_id,
+                    models.ShiftMember.start_time == body.start_time,
+                    models.ShiftMember.id != member_id)
+            .first()
+        )
+        if clash:
+            return err(3002, f"上班时刻 {body.start_time} 已被组内另一成员占用", status=400)
+    if body.hours is not None:
+        member.hours = body.hours
+    if body.days is not None:
+        member.days = body.days
+    if body.start_time is not None:
+        member.start_time = body.start_time or None
+    if body.position is not None:
+        member.position = body.position
+    if body.enabled is not None:
+        member.enabled = body.enabled
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_member_update",
+              f"CDT 联合换班：换班组 {group.name} 成员 {member.instance_name}（{member.instance_id}）配置已更新")
+    return ok({"id": member.id, "enabled": bool(member.enabled)})
+
+
+@router.delete("/shift-groups/{group_id}/members/{member_id}", summary="从换班组移除成员")
+def delete_shift_member(group_id: int, member_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                        _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    member = db.get(models.ShiftMember, member_id)
+    if member is None or member.group_id != group_id:
+        return err(3004, "换班组成员不存在", status=404)
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None or group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    name, iid = member.instance_name, member.instance_id
+    db.delete(member)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_member_delete",
+              f"CDT 联合换班：{name}（{iid}）已移出换班组 {group.name}，实例本身不受影响")
+    return ok({"deleted": True})
+
+
+@router.post("/shift-groups/{group_id}/manual-shift", summary="手动换班：立即换到下一台或指定成员")
+def manual_shift_group(group_id: int, body: ManualShiftIn,
+                       _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    if not group.enabled:
+        return err(3002, "换班组已停用，请先启用", status=400)
+    if group.breaker:
+        return err(3002, "换班组已熔断，请先重置熔断再手动换班", status=400)
+    from ..services import cdt_shift_service
+    try:
+        target, note = cdt_shift_service.manual_shift(
+            db, group, (body.target_instance_id or "").strip() or None)
+    except ValueError as exc:
+        return err(3002, str(exc), status=400)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_manual",
+              f"CDT 联合换班：{group.name} 手动换班——{note}")
+    return ok({"group_id": group.id, "target_instance_id": target.instance_id,
+               "target_instance_name": target.instance_name, "note": note})
+
+
+@router.post("/shift-groups/{group_id}/reset-breaker", summary="重置换班组熔断")
+def reset_shift_breaker(group_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                        _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    if not group.breaker:
+        return err(3002, "换班组未熔断，无需重置", status=400)
+    from ..services import cdt_shift_service
+    reason = group.breaker_reason or ""
+    cdt_shift_service.reset_breaker(db, group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_shift_breaker_reset",
+              f"CDT 联合换班：{group.name} 熔断已人工重置（原原因：{reason}），下轮恢复换班")
+    return ok({"id": group.id, "breaker": False})
+
+
+@router.get("/shift-groups/{group_id}/runs", summary="换班组班次历史（只读）")
+def list_shift_runs(
+    group_id: int,
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    limit: int = Query(50, description="最多返回条数"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = db.get(models.ShiftGroup, group_id)
+    if group is None:
+        return err(3004, "换班组不存在", status=404)
+    if group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与换班组不符", status=400)
+    from ..services import cdt_shift_service
+    return ok(cdt_shift_service.shift_runs(db, group_id, limit))
+
+
+# ---------------- CDT 流量均衡 ----------------
+class BalanceGroupIn(BaseModel):
+    tenant_id: int
+    name: str = ""
+    eval_period_hours: int = 6
+    diff_threshold_gb: float = 10.0
+    enabled: bool | None = None
+
+
+class BalanceMemberIn(BaseModel):
+    tenant_id: int
+    instance_id: str
+    position: int | None = None
+    enabled: bool | None = None
+
+
+@router.get("/balance-groups", summary="CDT 流量均衡组列表（含实时状态，只读）")
+def list_balance_groups(
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """返回该租户归属的全部均衡组，每组配成员实时状态 + 各成员流量 + 在跑成员 + 下次评估 + 阶段。"""
+    tenant = db.get(models.Tenant, tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    try:
+        from ..services import cdt_balance_service
+        return ok(cdt_balance_service.balance_groups_status(db, tenant))
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    except Exception:
+        log.exception("CDT 均衡组列表查询未知异常 tenant_id=%s", tenant_id)
+        return err(3100, "查询失败", status=500)
+
+
+@router.post("/balance-groups", summary="新建 CDT 流量均衡组")
+def create_balance_group(body: BalanceGroupIn, _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tenant = db.get(models.Tenant, body.tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "该租户不是阿里云账号", status=400)
+    if not body.name.strip():
+        return err(3002, "均衡组名称不能为空", status=400)
+    from ..services import cdt_balance_service
+    cfg_err = cdt_balance_service.validate_group(body.eval_period_hours, body.diff_threshold_gb)
+    if cfg_err:
+        return err(3002, cfg_err, status=400)
+    group = models.BalanceGroup(
+        tenant_id=body.tenant_id, name=body.name.strip(),
+        eval_period_hours=body.eval_period_hours,
+        diff_threshold_gb=body.diff_threshold_gb,
+        min_duty_minutes=cdt_balance_service.MIN_DUTY_MINUTES,
+        enabled=True if body.enabled is None else body.enabled,
+    )
+    db.add(group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_group_create",
+              f"CDT 流量均衡：新建均衡组 {group.name}（每 {group.eval_period_hours} 小时评估，"
+              f"差值阈值 {group.diff_threshold_gb:.2f} GB，最短当班 30 分钟）"
+              f"{'（已启用）' if group.enabled else '（已停用）'}")
+    return ok({"id": group.id, "tenant_id": group.tenant_id, "name": group.name,
+               "eval_period_hours": group.eval_period_hours,
+               "diff_threshold_gb": group.diff_threshold_gb,
+               "enabled": bool(group.enabled)})
+
+
+@router.put("/balance-groups/{group_id}", summary="更新 CDT 流量均衡组（名称/评估周期/差值阈值/启用开关）")
+def update_balance_group(group_id: int, body: BalanceGroupIn,
+                         _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    if not body.name.strip():
+        return err(3002, "均衡组名称不能为空", status=400)
+    from ..services import cdt_balance_service
+    cfg_err = cdt_balance_service.validate_group(body.eval_period_hours, body.diff_threshold_gb)
+    if cfg_err:
+        return err(3002, cfg_err, status=400)
+    old_enabled = bool(group.enabled)
+    old_period = group.eval_period_hours
+    group.name = body.name.strip()
+    group.eval_period_hours = body.eval_period_hours
+    group.diff_threshold_gb = body.diff_threshold_gb
+    if body.eval_period_hours != old_period:
+        # 评估周期变了，整点边界语义也变了：清掉上次评估点，下轮按新周期评估。
+        group.last_eval_slot = None
+    if body.enabled is not None:
+        group.enabled = body.enabled
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_group_update",
+              f"CDT 流量均衡：{group.name} 配置已更新"
+              + (f"，评估周期由 {old_period} 小时改为 {group.eval_period_hours} 小时" if old_period != group.eval_period_hours else "")
+              + (f"，均衡已启用" if group.enabled and not old_enabled else "")
+              + (f"，均衡已停用" if old_enabled and not group.enabled else ""))
+    return ok({"id": group.id, "enabled": bool(group.enabled)})
+
+
+@router.delete("/balance-groups/{group_id}", summary="删除 CDT 流量均衡组（成员与评估记录一并删除）")
+def delete_balance_group(group_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                         _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    name = group.name
+    db.delete(group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_group_delete",
+              f"CDT 流量均衡：已删除均衡组 {name}（成员与评估记录一并删除，实例本身不受影响）")
+    return ok({"deleted": True})
+
+
+@router.post("/balance-groups/{group_id}/members", summary="向均衡组添加成员")
+def add_balance_member(group_id: int, body: BalanceMemberIn,
+                       _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    # 成员租户可以与组归属租户不同（一账号一台），但必须是真实存在的阿里云租户。
+    tenant = db.get(models.Tenant, body.tenant_id)
+    if tenant is None:
+        return err(2001, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "") != "aliyun":
+        return err(2002, "成员租户不是阿里云账号", status=400)
+    if not body.instance_id.strip():
+        return err(3002, "instance_id 不能为空", status=400)
+    from ..services import cdt_balance_service
+    exists = (
+        db.query(models.BalanceMember)
+        .filter(models.BalanceMember.group_id == group_id,
+                models.BalanceMember.instance_id == body.instance_id)
+        .first()
+    )
+    if exists:
+        return err(3002, "该实例已在本组中，请勿重复添加", status=400)
+    exclusive_err = _check_member_exclusive(db, body.tenant_id, body.instance_id,
+                                            kind_label="均衡组",
+                                            exclude_balance_group_id=group_id)
+    if exclusive_err:
+        return err(3002, exclusive_err, status=400)
+    account_err = cdt_balance_service.validate_member_account(db, group_id, body.tenant_id)
+    if account_err:
+        return err(3002, account_err, status=400)
+    try:
+        provider = get_provider(tenant)
+        inst = provider.get_instance(body.instance_id)  # 校验实例存在，顺带取显示名
+    except ProviderError as exc:
+        return err(exc.code, exc.message, status=exc.http_status)
+    max_pos = (
+        db.query(models.BalanceMember.position)
+        .filter(models.BalanceMember.group_id == group_id)
+        .order_by(models.BalanceMember.position.desc())
+        .first()
+    )
+    member = models.BalanceMember(
+        group_id=group_id, tenant_id=body.tenant_id, instance_id=body.instance_id,
+        instance_name=inst.name,
+        position=body.position if body.position is not None else (max_pos[0] + 1 if max_pos else 0),
+        enabled=True if body.enabled is None else body.enabled,
+    )
+    db.add(member)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_member_add",
+              f"CDT 流量均衡：{inst.name}（{body.instance_id}，租户 {tenant.name}）"
+              f"已加入均衡组 {group.name}")
+    return ok({"id": member.id, "group_id": group_id, "instance_id": member.instance_id,
+               "instance_name": member.instance_name, "enabled": bool(member.enabled)})
+
+
+@router.put("/balance-groups/{group_id}/members/{member_id}", summary="更新均衡组成员（顺序/启用开关）")
+def update_balance_member(group_id: int, member_id: int, body: BalanceMemberIn,
+                          _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    member = db.get(models.BalanceMember, member_id)
+    if member is None or member.group_id != group_id:
+        return err(3004, "均衡组成员不存在", status=404)
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if body.tenant_id != member.tenant_id:
+        return err(3002, "成员租户不可更改，如需换账号请先移除再重新添加", status=400)
+    if body.position is not None:
+        member.position = body.position
+    if body.enabled is not None:
+        member.enabled = body.enabled
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_member_update",
+              f"CDT 流量均衡：均衡组 {group.name} 成员 {member.instance_name}（{member.instance_id}）配置已更新")
+    return ok({"id": member.id, "enabled": bool(member.enabled)})
+
+
+@router.delete("/balance-groups/{group_id}/members/{member_id}", summary="从均衡组移除成员")
+def delete_balance_member(group_id: int, member_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                          _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    member = db.get(models.BalanceMember, member_id)
+    if member is None or member.group_id != group_id:
+        return err(3004, "均衡组成员不存在", status=404)
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None or group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    name, iid = member.instance_name, member.instance_id
+    db.delete(member)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_member_delete",
+              f"CDT 流量均衡：{name}（{iid}）已移出均衡组 {group.name}，实例本身不受影响")
+    return ok({"deleted": True})
+
+
+@router.post("/balance-groups/{group_id}/evaluate", summary="手动立即评估：越过整点边界强制评估一次")
+def evaluate_balance_group(group_id: int, body: BalanceGroupIn,
+                           _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    if not group.enabled:
+        return err(3002, "均衡组已停用，请先启用", status=400)
+    if group.exhausted:
+        return err(3002, "均衡组已耗尽，请先重置耗尽再手动评估", status=400)
+    from ..services import cdt_balance_service
+    action = cdt_balance_service.evaluate_group_now(db, group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_evaluate",
+              f"CDT 流量均衡：{group.name} 手动立即评估，结果：{action}")
+    return ok({"group_id": group.id, "action": action})
+
+
+@router.post("/balance-groups/{group_id}/reset-exhausted", summary="重置均衡组耗尽")
+def reset_balance_exhausted(group_id: int, tenant_id: int = Query(description="租户 ID（必填）"),
+                            _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    if not group.exhausted:
+        return err(3002, "均衡组未耗尽，无需重置", status=400)
+    from ..services import cdt_balance_service
+    reason = group.exhausted_reason or ""
+    cdt_balance_service.reset_exhausted(db, group)
+    db.commit()
+    write_log(db, _user.id, "aliyun.cdt_balance_exhausted_reset",
+              f"CDT 流量均衡：{group.name} 耗尽已人工重置（原原因：{reason}），下轮恢复评估")
+    return ok({"id": group.id, "exhausted": False})
+
+
+@router.get("/balance-groups/{group_id}/runs", summary="均衡组评估历史（只读）")
+def list_balance_runs(
+    group_id: int,
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    limit: int = Query(50, description="最多返回条数"),
+    _user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if group.tenant_id != tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    from ..services import cdt_balance_service
+    return ok(cdt_balance_service.balance_runs(db, group_id, limit))
+
+
 # ---------------- 新建实例（按量付费） ----------------
 class AliInstanceCreateIn(BaseModel):
     tenant_id: int
