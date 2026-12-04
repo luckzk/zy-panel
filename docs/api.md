@@ -371,9 +371,9 @@
 | GET | /api/v1/aliyun/rds/instances/{db_id}/databases | RDS 实例数据库列表 |
 | GET | /api/v1/aliyun/rds/instances/{db_id}/accounts | RDS 实例账号列表 |
 | GET | /api/v1/aliyun/monitoring/overview | 全局流量监控聚合（多实例带宽总览） |
-| GET | /api/v1/aliyun/cdt-traffic | CDT 流量（当月累计，定时采样最新值，只读） |
-| GET | /api/v1/aliyun/cdt-protection | CDT 流量保护状态（每实例阈值 + 超限标记，只读） |
-| POST | /api/v1/aliyun/cdt-protection/threshold | 设置实例 CDT 流量保护阈值 |
+| GET | /api/v1/aliyun/cdt-traffic | CDT 流量（当月累计，定时采样最新值，只读；支持 region_id，流量包按地域分池） |
+| GET | /api/v1/aliyun/cdt-protection | CDT 流量保护状态（每实例阈值 + 超限标记，只读；支持 region_id，实例列表与配额按地域算） |
+| POST | /api/v1/aliyun/cdt-protection/threshold | 设置实例 CDT 流量保护阈值（body 可带 region_id，配额与实例校验按它） |
 | GET | /api/v1/aliyun/keepalives | CDT 单机保活列表（含实时状态，只读） |
 | POST | /api/v1/aliyun/keepalives | 新建 CDT 单机保活（可选 `region_id`，在该地域校验实例并存入行） |
 | PUT | /api/v1/aliyun/keepalives/{keepalive_id} | 更新 CDT 单机保活（窗口/启用开关） |

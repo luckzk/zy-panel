@@ -291,13 +291,13 @@ def check_manual_start(db: Session, tenant: models.Tenant, provider,
     return True, ""
 
 
-def protection_status(db: Session, tenant: models.Tenant) -> dict:
+def protection_status(db: Session, tenant: models.Tenant, region_id: str | None = None) -> dict:
     """保护状态总览（给 GET 接口用）：解析流量 + 实例列表 + 各行保护配置。"""
     provider = get_provider(tenant)
-    pool = cdt_pool_of(tenant.region or "")
+    pool = cdt_pool_of(region_id or tenant.region or "")
     quota = CDT_POOL_QUOTAS[pool]
     resolved = resolve_cdt_traffic(db, tenant.id, pool)
-    instances = provider.list_instances()
+    instances = provider.list_instances(region_id=region_id)
     rows = {
         r.instance_id: r
         for r in db.query(models.CdtProtection)
