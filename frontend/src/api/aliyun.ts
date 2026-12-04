@@ -120,8 +120,8 @@ export interface AliImage {
   description: string;
 }
 
-export async function listAliImages(tenantId: number): Promise<AliImage[]> {
-  const resp = await api.get('/api/v1/aliyun/images', { params: { tenant_id: tenantId } });
+export async function listAliImages(tenantId: number, regionId?: string): Promise<AliImage[]> {
+  const resp = await api.get('/api/v1/aliyun/images', { params: { tenant_id: tenantId, region_id: regionId || undefined } });
   return (resp.data as AliImage[]) ?? [];
 }
 
@@ -131,13 +131,13 @@ export async function listAliPublicImages(tenantId: number, osType = 'linux', re
 }
 
 export async function createAliImage(tenantId: number, body: {
-  instance_id?: string; snapshot_id?: string; name: string; description?: string;
+  instance_id?: string; snapshot_id?: string; name: string; description?: string; region_id?: string;
 }): Promise<void> {
   await api.post('/api/v1/aliyun/images', { tenant_id: tenantId, ...body });
 }
 
-export async function deleteAliImage(tenantId: number, imageId: string): Promise<void> {
-  await api.delete(`/api/v1/aliyun/images/${encodeURIComponent(imageId)}`, { params: { tenant_id: tenantId } });
+export async function deleteAliImage(tenantId: number, imageId: string, regionId?: string): Promise<void> {
+  await api.delete(`/api/v1/aliyun/images/${encodeURIComponent(imageId)}`, { params: { tenant_id: tenantId, region_id: regionId || undefined } });
 }
 
 /** 费用 */
@@ -201,8 +201,8 @@ export interface AliSpotTaskInput {
   interval_sec?: number; max_attempts?: number;
 }
 
-export async function listAliSpotTasks(tenantId: number): Promise<AliSpotTask[]> {
-  const resp = await api.get('/api/v1/aliyun/spot-tasks', { params: { tenant_id: tenantId } });
+export async function listAliSpotTasks(tenantId: number, regionId?: string): Promise<AliSpotTask[]> {
+  const resp = await api.get('/api/v1/aliyun/spot-tasks', { params: { tenant_id: tenantId, region_id: regionId || undefined } });
   return (resp.data as AliSpotTask[]) ?? [];
 }
 
@@ -613,6 +613,8 @@ export interface AliKeepalive {
   tenant_id: number;
   instance_id: string;
   instance_name: string;
+  /** 实例所在地域（创建时所选地域，保活按此地域执行） */
+  region_id: string | null;
   enabled: boolean;
   start_time: string | null;
   end_time: string | null;
@@ -643,6 +645,8 @@ export interface AliKeepaliveInput {
   start_day?: number | null;
   end_day?: number | null;
   enabled?: boolean;
+  /** 实例所在地域，不填用租户默认地域；创建后保活按此地域执行 */
+  region_id?: string | null;
 }
 
 export async function listAliKeepalives(tenantId: number): Promise<AliKeepalive[]> {
@@ -672,6 +676,8 @@ export interface AliShiftMember {
   group_id: number;
   instance_id: string;
   instance_name: string;
+  /** 实例所在地域（加组时所选地域，换班按此地域执行） */
+  region_id: string | null;
   /** hours 模式下每班工时（小时）；timetable 模式不用；monthly 模式不用 */
   hours: number;
   /** monthly 模式下每轮天数 */
@@ -725,6 +731,8 @@ export interface AliShiftMemberInput {
   start_time?: string | null;
   position?: number | null;
   enabled?: boolean;
+  /** 实例所在地域，不填用租户默认地域；加组后换班按此地域执行 */
+  region_id?: string | null;
 }
 
 export interface AliShiftRun {
@@ -824,6 +832,8 @@ export interface AliBalanceMember {
   tenant_id: number;
   instance_id: string;
   instance_name: string;
+  /** 实例所在地域（加组时所选地域，均衡按此地域执行） */
+  region_id: string | null;
   position: number;
   enabled: boolean;
   /** 实时实例状态（RUNNING/STOPPED/STARTING/…），实例已释放时为 null */
@@ -881,6 +891,8 @@ export interface AliBalanceMemberInput {
   instance_id: string;
   position?: number | null;
   enabled?: boolean;
+  /** 实例所在地域，不填用成员租户默认地域；加组后均衡按此地域执行 */
+  region_id?: string | null;
 }
 
 export interface AliBalanceRun {

@@ -79,13 +79,15 @@ export default function AliyunVpc() {
       .finally(() => setTenantsLoaded(true));
   }, []);
 
-  // 地域列表：运行时拉取（非写死）
+  // 地域列表：运行时拉取（非写死）；切租户时重置为新租户的存的地域
   useEffect(() => {
     if (tenantId === undefined) return;
     listTenantRegions(tenantId)
       .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: `${r.name}（${r.id}）` }))))
       .catch(() => setRegions([]));
-  }, [tenantId]);
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fetchVpcs = useCallback(async (tid: number, region?: string) => {
     setLoading(true);

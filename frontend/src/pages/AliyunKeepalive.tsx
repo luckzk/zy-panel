@@ -4,7 +4,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
-import { listTenants, type TenantOption } from '../api/tenants';
+import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
 import { listInstances } from '../api/instances';
 import type { Instance } from '../types';
 import {
@@ -46,6 +46,9 @@ function statusTag(r: AliKeepalive) {
 export default function AliyunKeepalive() {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [tenantId, setTenantId] = useState<number>();
+  // 页面级地域：只影响实例下拉可选范围与新建校验；已保存的保活按创建时存的地域执行
+  const [regions, setRegions] = useState<{ value: string; label: string }[]>([]);
+  const [regionId, setRegionId] = useState<string>();
   const [rows, setRows] = useState<AliKeepalive[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
   const [loading, setLoading] = useState(false);
@@ -62,12 +65,12 @@ export default function AliyunKeepalive() {
     }).catch(() => setTenants([]));
   }, []);
 
-  const fetchRows = useCallback(async (tid: number) => {
+  const fetchRows = useCallback(async (tid: number, region?: string) => {
     setLoading(true);
     try {
       const [list, inst] = await Promise.all([
         listAliKeepalives(tid),
-        listInstances({ tenant_id: tid, page_size: 100 }, '').catch(() => ({ items: [], total: 0 })),
+        listInstances({ tenant_id: tid, page_size: 100, region_id: region }, '').catch(() => ({ items: [], total: 0 })),
       ]);
       setRows(list);
       setInstances(inst.items);
@@ -78,17 +81,27 @@ export default function AliyunKeepalive() {
     }
   }, []);
 
+  // 切租户时地域列表重拉、地域重置为新租户的存的地域，实例下拉按新地域重查
   useEffect(() => {
-    if (tenantId !== undefined) fetchRows(tenantId);
-  }, [tenantId, fetchRows]);
+    if (tenantId === undefined) return;
+    listTenantRegions(tenantId)
+      .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id }))))
+      .catch(() => setRegions([]));
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (tenantId !== undefined) fetchRows(tenantId, regionId);
+  }, [tenantId, regionId, fetchRows]);
 
   // 保活每 60 秒巡检一次，页面 30 秒刷新一次状态
   useEffect(() => {
     if (tenantId === undefined) return;
     if (!rows.some((r) => r.enabled)) return;
-    const timer = setInterval(() => fetchRows(tenantId), 30000);
+    const timer = setInterval(() => fetchRows(tenantId, regionId), 30000);
     return () => clearInterval(timer);
-  }, [tenantId, rows, fetchRows]);
+  }, [tenantId, regionId, rows, fetchRows]);
 
   const openCreate = () => {
     if (tenantId === undefined) return;
@@ -154,11 +167,12 @@ export default function AliyunKeepalive() {
           start_day: (values.start_day as number | null) ?? null,
           end_day: (values.end_day as number | null) ?? null,
           enabled: values.enabled as boolean,
+          region_id: regionId,
         });
         message.success('保活已创建，巡检每 60 秒执行一次');
       }
       setModalOpen(false);
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } finally {
       setSaving(false);
     }
@@ -177,7 +191,7 @@ export default function AliyunKeepalive() {
         enabled,
       });
       message.success(enabled ? '保活已启用' : '保活已停用');
-      fetchRows(tenantId);
+      fetchRows(tenantId, regionId);
     } catch {
       /* 失败已由拦截器提示 */
     }
@@ -187,7 +201,7 @@ export default function AliyunKeepalive() {
     if (tenantId === undefined) return;
     await deleteAliKeepalive(r.id, tenantId);
     message.success('保活配置已删除，实例本身不受影响');
-    fetchRows(tenantId);
+    fetchRows(tenantId, regionId);
   };
 
   const columns: ColumnsType<AliKeepalive> = [
@@ -200,6 +214,7 @@ export default function AliyunKeepalive() {
         </div>
       ),
     },
+    { title: '地域', dataIndex: 'region_id', key: 'region', width: 130, render: (v: string | null) => v || '—' },
     {
       title: '启用', key: 'enabled', width: 80,
       render: (_, r) => <Switch checked={r.enabled} onChange={(v) => toggleEnabled(r, v)} />,
@@ -253,13 +268,27 @@ export default function AliyunKeepalive() {
         }
         extra={<Button type="primary" disabled={tenantId === undefined} onClick={openCreate}>新建保活</Button>}
       >
-        <Select
-          style={{ width: 280, marginBottom: 16 }}
-          placeholder="选择阿里云租户"
-          value={tenantId}
-          onChange={setTenantId}
-          options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
-        />
+        <Space style={{ marginBottom: 8 }}>
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择阿里云租户"
+            value={tenantId}
+            onChange={setTenantId}
+            options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
+          />
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择地域"
+            value={regionId}
+            onChange={setRegionId}
+            options={regions}
+            showSearch
+            optionFilterProp="label"
+          />
+        </Space>
+        <div style={{ fontSize: 12, color: '#8c8c8c', marginBottom: 16 }}>
+          地域仅用于选择实例，新建保活时按该地域校验实例；已保存的保活按创建时存的地域执行，不会被改写。
+        </div>
         <Table<AliKeepalive>
           rowKey="id" columns={columns} dataSource={rows} loading={loading}
           scroll={{ x: 1100 }} pagination={{ showTotal: (t) => `共 ${t} 条保活` }}

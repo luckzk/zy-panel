@@ -24,6 +24,9 @@ const STATUS_TEXT: Record<string, string> = {
 export default function AliyunSpot() {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [tenantId, setTenantId] = useState<number>();
+  // 页面级地域：过滤任务列表；新建弹窗默认用它（非租户存的地域）
+  const [pageRegions, setPageRegions] = useState<{ value: string; label: string }[]>([]);
+  const [regionId, setRegionId] = useState<string>();
   const [tasks, setTasks] = useState<AliSpotTask[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
@@ -55,10 +58,10 @@ export default function AliyunSpot() {
     }).catch(() => setTenants([]));
   }, []);
 
-  const fetchTasks = useCallback(async (tid: number) => {
+  const fetchTasks = useCallback(async (tid: number, region?: string) => {
     setLoading(true);
     try {
-      setTasks(await listAliSpotTasks(tid));
+      setTasks(await listAliSpotTasks(tid, region));
     } catch {
       message.error('查询失败');
     } finally {
@@ -66,17 +69,27 @@ export default function AliyunSpot() {
     }
   }, []);
 
+  // 切租户时地域列表重拉、地域重置为新租户的存的地域，任务按新地域重查
   useEffect(() => {
-    if (tenantId !== undefined) fetchTasks(tenantId);
-  }, [tenantId, fetchTasks]);
+    if (tenantId === undefined) return;
+    listTenantRegions(tenantId)
+      .then((rs) => setPageRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id }))))
+      .catch(() => setPageRegions([]));
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (tenantId !== undefined) fetchTasks(tenantId, regionId);
+  }, [tenantId, regionId, fetchTasks]);
 
   // 定时刷新运行中任务的状态
   useEffect(() => {
     if (tenantId === undefined) return;
     if (!tasks.some((t) => t.status === 'running')) return;
-    const timer = setInterval(() => fetchTasks(tenantId), 10000);
+    const timer = setInterval(() => fetchTasks(tenantId, regionId), 10000);
     return () => clearInterval(timer);
-  }, [tenantId, tasks, fetchTasks]);
+  }, [tenantId, regionId, tasks, fetchTasks]);
 
   /** 按地域拉取级联数据（规格/镜像/交换机）：逐个先回先填 + 缓存 */
   const loadCascade = (tid: number, region: string) => {
@@ -116,12 +129,13 @@ export default function AliyunSpot() {
       .finally(() => setCascadeLoading(false));
   };
 
-  /** 打开新建弹窗：先开弹窗，地域和级联数据后台加载 */
+  /** 打开新建弹窗：先开弹窗，地域和级联数据后台加载；新建默认用页面级地域 */
   const openModal = () => {
     if (tenantId === undefined || !tenant) return;
+    const defaultRegion = regionId ?? tenant.region;
     form.resetFields();
     form.setFieldsValue({
-      region_id: tenant.region, spot_strategy: 'SpotWithPriceLimit',
+      region_id: defaultRegion, spot_strategy: 'SpotWithPriceLimit',
       system_disk_category: 'cloud_essd', system_disk_size: 40,
       bandwidth_out: 5, interval_sec: 60, max_attempts: 0,
     });
@@ -129,7 +143,7 @@ export default function AliyunSpot() {
     listTenantRegions(tenantId)
       .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id }))))
       .catch(() => message.error('地域列表加载失败'));
-    loadCascade(tenantId, tenant.region).catch(() => message.error('拉取基础数据失败'));
+    loadCascade(tenantId, defaultRegion).catch(() => message.error('拉取基础数据失败'));
   };
 
   /** 切换地域：级联数据按新地域重拉，清空已选的可用区/规格/镜像/交换机 */
@@ -175,29 +189,30 @@ export default function AliyunSpot() {
     await createAliSpotTask(body);
     message.success('抢占式任务已创建，可在列表中启动');
     setModalOpen(false);
-    fetchTasks(tenantId);
+    fetchTasks(tenantId, regionId);
   };
 
   const doStart = async (t: AliSpotTask) => {
     await startAliSpotTask(t.id);
     message.success('任务已启动，后台开始轮询创建');
-    if (tenantId !== undefined) fetchTasks(tenantId);
+    if (tenantId !== undefined) fetchTasks(tenantId, regionId);
   };
 
   const doPause = async (t: AliSpotTask) => {
     await pauseAliSpotTask(t.id);
     message.success('任务已暂停');
-    if (tenantId !== undefined) fetchTasks(tenantId);
+    if (tenantId !== undefined) fetchTasks(tenantId, regionId);
   };
 
   const doDelete = async (t: AliSpotTask) => {
     await deleteAliSpotTask(t.id);
     message.success('任务已删除');
-    if (tenantId !== undefined) fetchTasks(tenantId);
+    if (tenantId !== undefined) fetchTasks(tenantId, regionId);
   };
 
   const columns: ColumnsType<AliSpotTask> = [
     { title: '任务名称', dataIndex: 'name', key: 'name', width: 160 },
+    { title: '地域', dataIndex: 'region_id', key: 'region', width: 130 },
     {
       title: '状态', dataIndex: 'status', key: 'status', width: 90,
       render: (v: string) => <Tag color={STATUS_COLOR[v] || 'default'}>{STATUS_TEXT[v] || v}</Tag>,
@@ -246,13 +261,24 @@ export default function AliyunSpot() {
         }
         extra={<Button type="primary" disabled={tenantId === undefined} onClick={openModal}>新建任务</Button>}
       >
-        <Select
-          style={{ width: 280, marginBottom: 16 }}
-          placeholder="选择阿里云租户"
-          value={tenantId}
-          onChange={setTenantId}
-          options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
-        />
+        <Space style={{ marginBottom: 16 }}>
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择阿里云租户"
+            value={tenantId}
+            onChange={setTenantId}
+            options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
+          />
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择地域"
+            value={regionId}
+            onChange={setRegionId}
+            options={pageRegions}
+            showSearch
+            optionFilterProp="label"
+          />
+        </Space>
         <Table<AliSpotTask>
           rowKey="id" columns={columns} dataSource={tasks} loading={loading}
           scroll={{ x: 1400 }} pagination={{ showTotal: (t) => `共 ${t} 个任务` }}

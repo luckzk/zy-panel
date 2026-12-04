@@ -3,7 +3,7 @@ import {
   Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { listTenants, type TenantOption } from '../api/tenants';
+import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
 import { createAliImage, deleteAliImage, listAliImages, type AliImage } from '../api/aliyun';
 import { getProviderMeta } from '../providers/registry';
 
@@ -13,6 +13,8 @@ const meta = getProviderMeta('aliyun');
 export default function AliyunImages() {
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [tenantId, setTenantId] = useState<number>();
+  const [regions, setRegions] = useState<{ value: string; label: string }[]>([]);
+  const [regionId, setRegionId] = useState<string>();
   const [images, setImages] = useState<AliImage[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
@@ -26,10 +28,10 @@ export default function AliyunImages() {
     }).catch(() => setTenants([]));
   }, []);
 
-  const fetchImages = useCallback(async (tid: number) => {
+  const fetchImages = useCallback(async (tid: number, region?: string) => {
     setLoading(true);
     try {
-      setImages(await listAliImages(tid));
+      setImages(await listAliImages(tid, region));
     } catch {
       message.error('查询失败');
     } finally {
@@ -37,9 +39,19 @@ export default function AliyunImages() {
     }
   }, []);
 
+  // 切租户时地域列表重拉、地域重置为新租户的存的地域，列表按新地域重查
   useEffect(() => {
-    if (tenantId !== undefined) fetchImages(tenantId);
-  }, [tenantId, fetchImages]);
+    if (tenantId === undefined) return;
+    listTenantRegions(tenantId)
+      .then((rs) => setRegions(rs.map((r) => ({ value: r.id, label: r.name ? `${r.name}（${r.id}）` : r.id }))))
+      .catch(() => setRegions([]));
+    const t = tenants.find((x) => x.id === tenantId);
+    setRegionId(t?.region || undefined);
+  }, [tenantId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (tenantId !== undefined) fetchImages(tenantId, regionId);
+  }, [tenantId, regionId, fetchImages]);
 
   const onFinish = async (values: Record<string, string>) => {
     if (tenantId === undefined) return;
@@ -52,17 +64,18 @@ export default function AliyunImages() {
       snapshot_id: values.snapshot_id || undefined,
       name: values.name,
       description: values.description || '',
+      region_id: regionId,
     });
     message.success('镜像创建已提交（需等待状态变为可用）');
     setModalOpen(false);
-    fetchImages(tenantId);
+    fetchImages(tenantId, regionId);
   };
 
   const doDelete = async (im: AliImage) => {
     if (tenantId === undefined) return;
-    await deleteAliImage(tenantId, im.id);
+    await deleteAliImage(tenantId, im.id, regionId);
     message.success('镜像已删除');
-    fetchImages(tenantId);
+    fetchImages(tenantId, regionId);
   };
 
   const columns: ColumnsType<AliImage> = [
@@ -97,13 +110,24 @@ export default function AliyunImages() {
         }
         extra={<Button type="primary" disabled={tenantId === undefined} onClick={() => { form.resetFields(); setModalOpen(true); }}>创建镜像</Button>}
       >
-        <Select
-          style={{ width: 280, marginBottom: 16 }}
-          placeholder="选择阿里云租户"
-          value={tenantId}
-          onChange={setTenantId}
-          options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
-        />
+        <Space style={{ marginBottom: 16 }}>
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择阿里云租户"
+            value={tenantId}
+            onChange={setTenantId}
+            options={tenants.map((t) => ({ value: t.id, label: `${t.name}（${t.region}）` }))}
+          />
+          <Select
+            style={{ width: 280 }}
+            placeholder="选择地域"
+            value={regionId}
+            onChange={setRegionId}
+            options={regions}
+            showSearch
+            optionFilterProp="label"
+          />
+        </Space>
         <Table<AliImage>
           rowKey="id" columns={columns} dataSource={images} loading={loading}
           scroll={{ x: 1300 }} pagination={{ showTotal: (t) => `共 ${t} 个自定义镜像` }}
