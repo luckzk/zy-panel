@@ -3,19 +3,23 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Empty,
   Form,
   Input,
   InputNumber,
   Modal,
+  Radio,
   Select,
   Space,
+  Switch,
   Table,
   Tag,
   Tooltip,
   Typography,
   message,
 } from 'antd';
+import axios from 'axios';
 import { Link, useNavigate } from 'react-router-dom';
 import TerminateInstanceModal from '../components/TerminateInstanceModal';
 import {
@@ -30,11 +34,12 @@ import {
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import type { Instance, InstanceStatus } from '../types';
-import { getShapes, type Shape as ShapeMeta } from '../api/meta';
+import { getAvailabilityDomains, getBootVolumes, getCompartments, getImages, getShapes, getSubnets, type Shape as ShapeMeta } from '../api/meta';
 import { listTenants, listTenantRegions, type CloudRegion, type TenantOption } from '../api/tenants';
 import { getProviderMeta } from '../providers/registry';
 import {
   changeShape,
+  createOciInstance,
   listInstances,
   powerInstance,
   renameInstance,
@@ -50,6 +55,7 @@ import {
 } from '../api/aliyun';
 
 const { Text } = Typography;
+const { TextArea } = Input;
 
 /** 实例状态标签颜色 */
 const STATUS_COLOR: Record<InstanceStatus, string> = {
@@ -117,6 +123,28 @@ export default function Instances() {
   const [createImages, setCreateImages] = useState<{ value: string; label: string }[]>([]);
   const [createVswitches, setCreateVswitches] = useState<{ value: string; label: string }[]>([]);
   const [createSgs, setCreateSgs] = useState<{ value: string; label: string }[]>([]);
+  // OCI 新建实例
+  const [ociCreateOpen, setOciCreateOpen] = useState(false);
+  const [ociCreateLoading, setOciCreateLoading] = useState(false);
+  const [ociCreateDataLoading, setOciCreateDataLoading] = useState(false);
+  // 级联数据缓存：tenant:compartment -> 已映射的下拉选项，二次打开直接秒出
+  const ociCreateCascadeCache = useRef<Record<string, {
+    shapes: { value: string; label: string }[];
+    images: { value: string; label: string }[];
+    subnets: { value: string; label: string }[];
+    bootVolumes: { value: string; label: string }[];
+  }>>({});
+  const [ociCreateForm] = Form.useForm();
+  const [ociCompartments, setOciCompartments] = useState<{ value: string; label: string }[]>([]);
+  const [ociAds, setOciAds] = useState<{ value: string; label: string }[]>([]);
+  const [ociShapes, setOciShapes] = useState<{ value: string; label: string }[]>([]);
+  const [ociImages, setOciImages] = useState<{ value: string; label: string }[]>([]);
+  const [ociSubnets, setOciSubnets] = useState<{ value: string; label: string }[]>([]);
+  const [ociBootVolumes, setOciBootVolumes] = useState<{ value: string; label: string }[]>([]);
+  const ociShapeValue = Form.useWatch('shape', ociCreateForm);
+  const isOciFlexShape = (ociShapeValue ?? '').includes('Flex');
+  const ociSourceType = Form.useWatch('source_type', ociCreateForm);
+  const isOciBootVolume = ociSourceType === 'bootVolume';
   const isAliyunTenant = tenants.find((t) => t.id === tenantId)?.provider === 'aliyun';
   const navigate = useNavigate();
 
@@ -403,6 +431,148 @@ export default function Instances() {
     }
   };
 
+  /** 打开 OCI 新建实例弹窗：先开弹窗，级联数据后台加载（避免等接口才出弹窗） */
+  const openOciCreate = () => {
+    if (tenantId === undefined) return;
+    ociCreateForm.resetFields();
+    ociCreateForm.setFieldsValue({
+      source_type: 'image',
+      shape: 'VM.Standard.A1.Flex',
+      assign_public_ip: true,
+      fallback_to_snatch: false,
+    });
+    setOciCreateOpen(true);
+    loadOciCreateBase(tenantId);
+  };
+
+  /** OCI 新建：拉取租户级基础数据（compartment + 可用域），清空 compartment 下游 */
+  const loadOciCreateBase = (tid: number) => {
+    setOciCreateDataLoading(true);
+    Promise.allSettled([getCompartments(tid), getAvailabilityDomains(tid)]).then(([c, a]) => {
+      if (c.status === 'fulfilled') {
+        setOciCompartments(c.value.map((x) => ({ value: x.id, label: x.name })));
+      } else {
+        message.error('Compartment 列表加载失败，请检查租户连通性');
+      }
+      if (a.status === 'fulfilled') {
+        setOciAds(a.value.map((x) => ({ value: x.name, label: x.name })));
+      } else {
+        message.error('可用域列表加载失败，请检查租户连通性');
+      }
+      setOciCreateDataLoading(false);
+    });
+    setOciShapes([]);
+    setOciImages([]);
+    setOciSubnets([]);
+    setOciBootVolumes([]);
+  };
+
+  /** OCI 新建：按 compartment 拉取 Shape/镜像/子网/引导卷，逐个先回先填 + 缓存，二次打开秒出 */
+  const loadOciCreateCascade = (tid: number, compartmentId: string) => {
+    const key = `${tid}:${compartmentId}`;
+    const cached = ociCreateCascadeCache.current[key];
+    if (cached) {
+      setOciShapes(cached.shapes);
+      setOciImages(cached.images);
+      setOciSubnets(cached.subnets);
+      setOciBootVolumes(cached.bootVolumes);
+      return;
+    }
+    setOciCreateDataLoading(true);
+    const pShapes = getShapes(tid, compartmentId).then((shapes) => {
+      const m = shapes.map((s) => ({
+        value: s.shape,
+        label: s.is_flex && s.ocpus ? `${s.shape}（${s.ocpus} OCPU / ${s.memory_in_gbs} GB）` : s.shape,
+      }));
+      setOciShapes(m);
+      return m;
+    });
+    const pImages = getImages(tid, compartmentId).then((imgs) => {
+      const m = imgs.map((i) => ({
+        value: i.id,
+        label: `${i.display_name}（${i.operating_system} ${i.operating_system_version}）`,
+      }));
+      setOciImages(m);
+      return m;
+    });
+    const pSubnets = getSubnets(tid, compartmentId).then((subs) => {
+      const m = subs.map((s) => ({ value: s.id, label: `${s.display_name} · ${s.cidr_block}` }));
+      setOciSubnets(m);
+      return m;
+    });
+    const pBvs = getBootVolumes(tid, compartmentId).then((bvs) => {
+      const m = bvs.map((v) => ({
+        value: v.id,
+        label: `${v.display_name || '(未命名)'} · ${v.size_in_gbs}GB · ${v.availability_domain}`,
+      }));
+      setOciBootVolumes(m);
+      return m;
+    });
+    Promise.all([pShapes, pImages, pSubnets, pBvs])
+      .then(([shapes, images, subnets, bootVolumes]) => {
+        ociCreateCascadeCache.current[key] = { shapes, images, subnets, bootVolumes };
+      })
+      .catch(() => message.error('拉取基础数据失败'))
+      .finally(() => setOciCreateDataLoading(false));
+  };
+
+  /** OCI 新建弹窗内切换 compartment：下游全部重置并按新 compartment 重拉 */
+  const onOciCompartmentChange = (compartmentId: string) => {
+    if (tenantId === undefined) return;
+    ociCreateForm.setFieldsValue({
+      shape: 'VM.Standard.A1.Flex',
+      ocpus: undefined,
+      memory_in_gbs: undefined,
+      image_id: undefined,
+      boot_volume_id: undefined,
+      subnet_id: undefined,
+    });
+    loadOciCreateCascade(tenantId, compartmentId);
+  };
+
+  /** OCI 新建实例提交 */
+  const submitOciCreate = async () => {
+    if (tenantId === undefined) return;
+    try {
+      const v = await ociCreateForm.validateFields();
+      setOciCreateLoading(true);
+      const r = await createOciInstance(tenantId, {
+        compartment_id: v.compartment_id,
+        availability_domain: v.availability_domain,
+        shape: v.shape,
+        subnet_id: v.subnet_id,
+        image_id: isOciBootVolume ? '' : v.image_id,
+        boot_volume_id: isOciBootVolume ? v.boot_volume_id : '',
+        ocpus: v.ocpus ?? null,
+        memory_in_gbs: v.memory_in_gbs ?? null,
+        display_name: (v.display_name || '').trim() || undefined,
+        assign_public_ip: v.assign_public_ip ?? true,
+        ssh_public_key: (v.ssh_public_key || '').trim() || undefined,
+        fallback_to_snatch: v.fallback_to_snatch ?? false,
+        boot_volume_size_in_gbs: !isOciBootVolume && v.boot_volume_size_in_gbs ? Number(v.boot_volume_size_in_gbs) : null,
+      });
+      message.success(`实例已创建：${r.instance_id}`);
+      setOciCreateOpen(false);
+      refresh();
+    } catch (e) {
+      // 无库存回落为抢机任务（后端 3103，HTTP 502）：拦截器已提示过后端文案，这里补提示并关弹窗刷新
+      // 注意：_translate 把其他创建失败也译成 3103，必须凭 data.fallback_to_snatch 区分，
+      // 否则参数错误等非回落失败也会被误报成“已转为抢机任务”
+      if (axios.isAxiosError(e)) {
+        const payload = e.response?.data as { code?: number; data?: { fallback_to_snatch?: boolean; snatch_task_id?: number } } | undefined;
+        if (payload?.code === 3103 && payload.data?.fallback_to_snatch) {
+          const taskId = payload.data?.snatch_task_id;
+          message.success(`已转为抢机任务继续轮询${taskId ? `（任务 #${taskId}）` : ''}`);
+          setOciCreateOpen(false);
+          refresh();
+        }
+      }
+      /* 其他错误已由拦截器提示 */
+    } finally {
+      setOciCreateLoading(false);
+    }
+  };
+
   const columns: ColumnsType<Instance> = [
     {
       title: '实例名称',
@@ -527,11 +697,15 @@ export default function Instances() {
       title="实例管理"
       extra={
         <Space>
-          {isAliyunTenant && (
+          {isAliyunTenant ? (
             <Button type="primary" onClick={openCreate}>
               新建实例
             </Button>
-          )}
+          ) : tenantId !== undefined ? (
+            <Button type="primary" onClick={openOciCreate}>
+              新建实例
+            </Button>
+          ) : null}
           <Button onClick={refresh} loading={loading}>
             刷新
           </Button>
@@ -738,6 +912,171 @@ export default function Instances() {
               extra="8-30 位，须含大写/小写/数字/特殊字符中至少 3 种"
             >
               <Input.Password placeholder="实例 root 登录密码" autoComplete="new-password" />
+            </Form.Item>
+          </Space>
+        </Form>
+      </Modal>
+
+      {/* OCI 新建实例弹窗 */}
+      <Modal
+        title="新建实例（OCI）"
+        open={ociCreateOpen}
+        onCancel={() => setOciCreateOpen(false)}
+        onOk={submitOciCreate}
+        confirmLoading={ociCreateLoading}
+        destroyOnClose
+        width={640}
+      >
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="按量计费，拉起即产生费用"
+          description="实例创建成功后立即开始计费，不用时请及时终止或关机。"
+        />
+        <Form form={ociCreateForm} layout="vertical" preserve={false}>
+          <Form.Item label="租户">
+            <Input value={tenants.find((t) => t.id === tenantId)?.name ?? ''} disabled />
+          </Form.Item>
+          <Space style={{ display: 'flex' }}>
+            <Form.Item
+              name="compartment_id"
+              label="Compartment"
+              rules={[{ required: true, message: '请选择 Compartment' }]}
+              style={{ flex: 1 }}
+            >
+              <Select
+                options={ociCompartments}
+                loading={ociCreateDataLoading}
+                showSearch
+                optionFilterProp="label"
+                placeholder="选择 Compartment"
+                onChange={onOciCompartmentChange}
+              />
+            </Form.Item>
+            <Form.Item
+              name="availability_domain"
+              label="可用域"
+              rules={[{ required: true, message: '请选择可用域' }]}
+              style={{ flex: 1 }}
+            >
+              <Select
+                options={ociAds}
+                loading={ociCreateDataLoading}
+                showSearch
+                optionFilterProp="label"
+                placeholder="选择可用域"
+              />
+            </Form.Item>
+          </Space>
+          <Space style={{ display: 'flex' }}>
+            <Form.Item
+              name="shape"
+              label="Shape"
+              rules={[{ required: true, message: '请选择 Shape' }]}
+              style={{ flex: 2 }}
+            >
+              <Select
+                options={ociShapes}
+                loading={ociCreateDataLoading}
+                showSearch
+                optionFilterProp="label"
+                placeholder="请先选择 Compartment"
+              />
+            </Form.Item>
+            <Form.Item
+              name="subnet_id"
+              label="子网"
+              rules={[{ required: true, message: '请选择子网' }]}
+              style={{ flex: 2 }}
+            >
+              <Select
+                options={ociSubnets}
+                loading={ociCreateDataLoading}
+                showSearch
+                optionFilterProp="label"
+                placeholder="请先选择 Compartment"
+              />
+            </Form.Item>
+          </Space>
+          {isOciFlexShape && (
+            <Space style={{ display: 'flex' }}>
+              <Form.Item name="ocpus" label="OCPU 数" rules={[{ required: true, message: 'Flex 机型必填' }]} style={{ flex: 1 }}>
+                <InputNumber min={1} max={64} style={{ width: '100%' }} placeholder="如：4" />
+              </Form.Item>
+              <Form.Item name="memory_in_gbs" label="内存（GB）" rules={[{ required: true, message: 'Flex 机型必填' }]} style={{ flex: 1 }}>
+                <InputNumber min={1} max={1024} style={{ width: '100%' }} placeholder="如：24" />
+              </Form.Item>
+            </Space>
+          )}
+          <Form.Item
+            name="source_type"
+            label="启动源"
+            initialValue="image"
+            tooltip="从镜像新建：全新系统盘；从现有引导卷：保留原来系统盘的数据"
+          >
+            <Radio.Group
+              options={[
+                { value: 'image', label: '镜像（全新系统）' },
+                { value: 'bootVolume', label: '现有引导卷（保留数据）' },
+              ]}
+              onChange={() => {
+                ociCreateForm.setFieldsValue({ image_id: undefined, boot_volume_id: undefined });
+              }}
+            />
+          </Form.Item>
+          {!isOciBootVolume && (
+            <Form.Item
+              name="image_id"
+              label="镜像"
+              rules={[{ required: true, message: '请选择镜像' }]}
+            >
+              <Select
+                options={ociImages}
+                loading={ociCreateDataLoading}
+                showSearch
+                optionFilterProp="label"
+                placeholder="请先选择 Compartment"
+              />
+            </Form.Item>
+          )}
+          {isOciBootVolume && (
+            <Form.Item
+              name="boot_volume_id"
+              label="引导卷"
+              rules={[{ required: true, message: '请选择引导卷' }]}
+              tooltip="所选引导卷所在可用域须与上面选择的可用域一致"
+            >
+              <Select
+                options={ociBootVolumes}
+                loading={ociCreateDataLoading}
+                showSearch
+                optionFilterProp="label"
+                placeholder="请先选择 Compartment"
+              />
+            </Form.Item>
+          )}
+          {!isOciBootVolume && (
+            <Form.Item name="boot_volume_size_in_gbs" label="引导卷大小（GB，可选）">
+              <InputNumber min={50} max={32768} style={{ width: '100%' }} placeholder="留空使用默认值" />
+            </Form.Item>
+          )}
+          <Form.Item name="display_name" label="实例显示名（可选）">
+            <Input placeholder="留空则自动生成 panel-YYYYMMDD-HHMM" maxLength={255} />
+          </Form.Item>
+          <Form.Item
+            name="ssh_public_key"
+            label="SSH 公钥（可选）"
+            extra="须以 ssh-rsa 或 ssh-ed25519 开头"
+          >
+            <TextArea rows={2} placeholder="ssh-rsa AAAAB3..." />
+          </Form.Item>
+          <Space style={{ display: 'flex' }}>
+            <Form.Item name="assign_public_ip" label="分配公网 IP" valuePropName="checked" style={{ flex: 1 }}>
+              <Switch />
+            </Form.Item>
+            <Form.Item name="fallback_to_snatch" label="失败转抢机" valuePropName="checked" style={{ flex: 1 }}>
+              <Checkbox>无库存时自动转为抢机任务继续轮询</Checkbox>
             </Form.Item>
           </Space>
         </Form>

@@ -251,3 +251,34 @@ export async function changeShape(
     memory_in_gbs: input.memory_in_gbs ?? null,
   });
 }
+
+/** OCI 直接创建实例入参（与后端 OciInstanceCreateIn 一致） */
+export interface OciInstanceCreateInput {
+  compartment_id: string;
+  availability_domain: string;
+  shape: string;
+  subnet_id: string;
+  image_id?: string;
+  boot_volume_id?: string;
+  ocpus?: number | null;
+  memory_in_gbs?: number | null;
+  display_name?: string;
+  assign_public_ip?: boolean;
+  ssh_public_key?: string;
+  fallback_to_snatch?: boolean;
+  boot_volume_size_in_gbs?: number | null;
+}
+
+/** OCI 直接创建实例出参 */
+export interface OciInstanceCreated {
+  instance_id: string;
+  display_name: string;
+  shape: string;
+  availability_domain: string;
+}
+
+/** 直接创建 OCI 实例（无库存且 fallback_to_snatch=true 时后端回 3103 转抢机任务，调用方按 code 识别） */
+export async function createOciInstance(tenantId: number, body: OciInstanceCreateInput): Promise<OciInstanceCreated> {
+  const resp = await api.post('/api/v1/instances/oci', { tenant_id: tenantId, ...body });
+  return resp.data as OciInstanceCreated;
+}

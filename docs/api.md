@@ -48,6 +48,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | /api/v1/instances | 实例列表（多云分发，支持 `region_id`） |
+| POST | /api/v1/instances/oci | 直接创建 OCI 实例（无库存且 `fallback_to_snatch=true` 时自动转为抢机任务） |
 | GET | /api/v1/instances/{instance_id} | 实例详情（多云分发） |
 | POST | /api/v1/instances/{instance_id}/power | 电源操作：start/stop/reboot（多云分发） |
 | PUT | /api/v1/instances/{instance_id}/name | 改实例名 |
