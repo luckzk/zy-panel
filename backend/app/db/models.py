@@ -83,6 +83,7 @@ class SnatchTask(Base):
     compartment_id: Mapped[str] = mapped_column(String(255), default="")
     image_id: Mapped[str] = mapped_column(String(255), default="")
     boot_volume_id: Mapped[str] = mapped_column(String(255), default="")  # 从现有引导卷抢机（与 image_id 二选一）
+    boot_volume_size_in_gbs: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 镜像模式自定义引导卷大小（直接创建回落抢机时保留）
     subnet_id: Mapped[str] = mapped_column(String(255), default="")
     availability_domain: Mapped[str] = mapped_column(String(128), default="")
     availability_domains: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON 数组，多 AD 轮询抢机

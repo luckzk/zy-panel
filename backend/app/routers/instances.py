@@ -3,8 +3,10 @@
 列表、详情、电源操作、改名、改 shape、终止已接入真实 OCI 调用。
 """
 import logging
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
+from oci.exceptions import ConnectTimeout, RequestException, ServiceError
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -12,6 +14,7 @@ from ..core.deps import get_current_user, get_db
 from ..core.response import err, ok
 from ..db import models
 from ..services import instance_service, instance_tabs_service
+from ..services.instance_create_service import InstanceCreateSpec, build_launch_details
 from ..services.instance_service import OciApiError
 from ..services.oci_factory import get_compute_client, get_network_client, get_blockstorage_client
 
@@ -56,6 +59,139 @@ def _get_tenant_or_404(db: Session, tenant_id: int):
 
 def _handle_oci(exc: OciApiError):
     return err(exc.code, exc.message, status=exc.http_status)
+
+
+def _is_out_of_capacity(exc: ServiceError) -> bool:
+    """是否无库存：与 snatch_worker._classify_error 同口径。"""
+    code = (exc.code or "").lower()
+    msg = (exc.message or "").lower()
+    return "outofcapacity" in code or "hostcapacity" in code or "out of capacity" in msg
+
+
+# ---------------- 直接创建 OCI 实例 ----------------
+class OciInstanceCreateIn(BaseModel):
+    tenant_id: int
+    compartment_id: str
+    availability_domain: str
+    shape: str
+    subnet_id: str
+    image_id: str = ""
+    boot_volume_id: str = ""  # 与 image_id 二选一，引导卷优先
+    ocpus: float | None = None
+    memory_in_gbs: float | None = None
+    display_name: str | None = None  # 默认 panel-YYYYMMDD-HHMM
+    assign_public_ip: bool = True
+    ssh_public_key: str | None = None
+    fallback_to_snatch: bool = False  # 无库存时是否自动转为抢机任务
+    boot_volume_size_in_gbs: int | None = None  # 仅镜像模式生效
+
+
+@router.post("/oci", summary="直接创建 OCI 实例（无库存时可回落为抢机任务）")
+def create_oci_instance(
+    body: OciInstanceCreateIn,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from ..core.audit import write_log
+
+    tenant = _get_tenant_or_404(db, body.tenant_id)
+    if tenant is None:
+        return err(3004, "租户不存在", status=404)
+    if (getattr(tenant, "provider", None) or "oci") != "oci":
+        return err(3002, "直接创建实例仅支持 OCI 租户", status=400)
+    if not (body.image_id or "").strip() and not (body.boot_volume_id or "").strip():
+        return err(3002, "image_id 与 boot_volume_id 至少提供一个", status=400)
+    if "Flex" in (body.shape or "") and (body.ocpus is None or body.memory_in_gbs is None):
+        return err(3002, "Flex 机型必须指定 OCPU 数和内存大小", status=400)
+    if body.ssh_public_key and not (
+        body.ssh_public_key.startswith("ssh-rsa") or body.ssh_public_key.startswith("ssh-ed25519")
+    ):
+        return err(3002, "ssh_public_key 须以 ssh-rsa 或 ssh-ed25519 开头", status=400)
+
+    display_name = ((body.display_name or "").strip()
+                    or datetime.now().strftime("panel-%Y%m%d-%H%M"))[:255]
+    boot_volume_id = (body.boot_volume_id or "").strip()
+    image_id = (body.image_id or "").strip()
+
+    # 引导卷模式：校验引导卷存在且所在 AD 与请求一致
+    if boot_volume_id:
+        try:
+            blockstorage = get_blockstorage_client(tenant)
+        except ValueError as exc:
+            return _handle_oci(OciApiError(3101, f"租户配置异常：{exc}", 502))
+        try:
+            bv = blockstorage.get_boot_volume(boot_volume_id).data
+        except ServiceError as exc:
+            if (exc.status or 0) == 404:
+                return err(3002, "引导卷不存在，请检查 boot_volume_id", status=400)
+            return _handle_oci(instance_service._translate(exc, "查询引导卷"))
+        except (ConnectTimeout, RequestException) as exc:
+            return _handle_oci(OciApiError(3104, f"连接 OCI 超时：{exc}", 504))
+        bv_ad = getattr(bv, "availability_domain", "") or ""
+        if bv_ad and bv_ad != body.availability_domain:
+            return err(3002, f"引导卷所在可用域（{bv_ad}）与请求的可用域不一致", status=400)
+
+    try:
+        compute = get_compute_client(tenant)
+    except ValueError as exc:
+        return _handle_oci(OciApiError(3101, f"租户配置异常：{exc}", 502))
+    details = build_launch_details(
+        InstanceCreateSpec(
+            compartment_id=body.compartment_id,
+            availability_domain=body.availability_domain,
+            shape=body.shape,
+            subnet_id=body.subnet_id,
+            image_id=image_id,
+            boot_volume_id=boot_volume_id,
+            ocpus=body.ocpus,
+            memory_in_gbs=body.memory_in_gbs,
+            display_name=display_name,
+            assign_public_ip=body.assign_public_ip,
+            ssh_public_key=body.ssh_public_key,
+            boot_volume_size_in_gbs=body.boot_volume_size_in_gbs,
+        )
+    )
+    try:
+        resp = compute.launch_instance(details)
+    except (ConnectTimeout, RequestException) as exc:
+        return _handle_oci(OciApiError(3104, f"连接 OCI 超时：{exc}", 504))
+    except ServiceError as exc:
+        if _is_out_of_capacity(exc) and body.fallback_to_snatch:
+            # 无库存且要求回落：按 TG 向导的方式建一条 running 抢机任务，worker 接手轮询
+            task = models.SnatchTask(
+                tenant_id=tenant.id, name=f"自动抢机-{display_name}", shape=body.shape,
+                compartment_id=body.compartment_id, image_id=image_id,
+                boot_volume_id=boot_volume_id,
+                boot_volume_size_in_gbs=body.boot_volume_size_in_gbs,
+                subnet_id=body.subnet_id,
+                availability_domain=body.availability_domain,
+                ocpus=body.ocpus, memory_in_gbs=body.memory_in_gbs,
+                display_name=display_name, assign_public_ip=body.assign_public_ip,
+                ssh_public_key=body.ssh_public_key, status="running",
+            )
+            db.add(task)
+            db.commit()
+            db.refresh(task)
+            write_log(db, user.id, "snatch.create",
+                      f"创建实例暂无库存，已自动转为抢机任务 #{task.id}（{display_name}）")
+            return err(3103, f"创建实例失败：暂无库存，已转为抢机任务继续轮询（#{task.id}）",
+                       data={"fallback_to_snatch": True, "snatch_task_id": task.id,
+                             "snatch_task_name": task.name, "snatch_task_status": "running"},
+                       status=502)
+        return _handle_oci(instance_service._translate(exc, "创建实例"))
+    except Exception as exc:
+        log.exception("OCI 直接创建实例未知异常 tenant_id=%s", body.tenant_id)
+        return err(3100, f"创建实例失败：{str(exc)[:200]}", status=500)
+
+    instance_id = resp.data.id
+    write_log(db, user.id, "oci.instance_create",
+              f"直接创建 OCI 实例 {instance_id}（{display_name}，{body.shape}，{body.availability_domain}）")
+    return ok({
+        "instance_id": instance_id,
+        "display_name": display_name,
+        "shape": body.shape,
+        "availability_domain": body.availability_domain,
+    })
 
 
 @router.get("", summary="实例列表（多云分发）")

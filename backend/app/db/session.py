@@ -68,6 +68,7 @@ _MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("next_attempt_at", "DATETIME"),
         ("availability_domains", "TEXT"),
         ("boot_volume_id", "VARCHAR(255) DEFAULT ''"),
+        ("boot_volume_size_in_gbs", "INTEGER"),
         ("recent_logs", "TEXT"),
     ],
     "users": [

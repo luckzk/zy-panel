@@ -15,12 +15,12 @@ import logging
 import random
 from datetime import datetime, timedelta
 
-import oci
 from oci.exceptions import ConnectTimeout, RequestException, ServiceError
 
 from ..db import models
 from ..db.session import SessionLocal
 from ..services import oci_factory
+from ..services.instance_create_service import InstanceCreateSpec, build_launch_details
 
 log = logging.getLogger(__name__)
 
@@ -65,49 +65,6 @@ def _pick_availability_domain(task) -> str:
         except (json.JSONDecodeError, TypeError):
             log.warning("抢机任务 %s 的 availability_domains 解析失败，回退单 AD", getattr(task, "id", "?"))
     return task.availability_domain
-
-
-def _build_launch_details(task: models.SnatchTask) -> "oci.core.models.LaunchInstanceDetails":
-    """由任务配置构建 OCI 创建实例参数。
-
-    启动源二选一：boot_volume_id（现有引导卷，系统盘数据保留）优先，
-    否则用 image_id 从镜像新建。
-    """
-    boot_volume_id = getattr(task, "boot_volume_id", "") or ""
-    if boot_volume_id:
-        source_details = oci.core.models.InstanceSourceViaBootVolumeDetails(
-            boot_volume_id=boot_volume_id
-        )
-    else:
-        source_details = oci.core.models.InstanceSourceViaImageDetails(image_id=task.image_id)
-    vnic_details = oci.core.models.CreateVnicDetails(
-        subnet_id=task.subnet_id,
-        assign_public_ip=bool(task.assign_public_ip),
-        display_name=(task.display_name or task.name)[:255],
-    )
-    kwargs: dict = {
-        "availability_domain": _pick_availability_domain(task),
-        "compartment_id": task.compartment_id,
-        "display_name": (task.display_name or f"{task.name}-{task.attempts + 1}")[:255],
-        "shape": task.shape,
-        "source_details": source_details,
-        "create_vnic_details": vnic_details,
-    }
-    # 镜像模式保留顶层 image_id 兼容旧版 SDK；引导卷模式不需要
-    if not boot_volume_id:
-        kwargs["image_id"] = task.image_id  # 兼容旧版 SDK；主要通过 source_details 传递
-    if task.ocpus is not None and task.memory_in_gbs is not None:
-        kwargs["shape_config"] = oci.core.models.LaunchInstanceShapeConfigDetails(
-            ocpus=task.ocpus, memory_in_gbs=task.memory_in_gbs
-        )
-    if task.ssh_public_key:
-        kwargs["metadata"] = {"ssh_authorized_keys": task.ssh_public_key}
-    # 部分 SDK 版本 LaunchInstanceDetails 不接受 image_id 顶层参数，防御性剔除
-    try:
-        return oci.core.models.LaunchInstanceDetails(**kwargs)
-    except TypeError:
-        kwargs.pop("image_id", None)
-        return oci.core.models.LaunchInstanceDetails(**kwargs)
 
 
 def _classify_error(exc: ServiceError) -> tuple[str, str]:
@@ -187,7 +144,24 @@ async def attempt_create(task_id: int) -> None:
             _record_attempt(db, task, ok=False, error=f"租户配置异常：{exc}")
             return
 
-        details = _build_launch_details(task)
+        # 多 AD 轮询是抢机专属逻辑：先算出本次尝试的 AD 再传给共享组装函数
+        details = build_launch_details(
+            InstanceCreateSpec(
+                compartment_id=task.compartment_id,
+                availability_domain=_pick_availability_domain(task),
+                shape=task.shape,
+                subnet_id=task.subnet_id,
+                image_id=task.image_id or "",
+                boot_volume_id=getattr(task, "boot_volume_id", "") or "",
+                boot_volume_size_in_gbs=getattr(task, "boot_volume_size_in_gbs", None),
+                ocpus=task.ocpus,
+                memory_in_gbs=task.memory_in_gbs,
+                display_name=(task.display_name or f"{task.name}-{task.attempts + 1}")[:255],
+                vnic_display_name=(task.display_name or task.name)[:255],
+                assign_public_ip=bool(task.assign_public_ip),
+                ssh_public_key=task.ssh_public_key,
+            )
+        )
         try:
             resp = compute.launch_instance(details)
         except (ConnectTimeout, RequestException) as exc:
