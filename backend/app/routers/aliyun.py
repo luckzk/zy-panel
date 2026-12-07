@@ -1,5 +1,8 @@
 """阿里云厂商命名空间路由：磁盘/快照/EIP/监控（归一化之外的厂商能力）。"""
 import logging
+import threading
+import time
+import uuid
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from pydantic import BaseModel
@@ -10,6 +13,12 @@ from ..core.deps import get_current_user, get_db
 from ..core.response import err, ok
 from ..db import models
 from ..providers import get_provider
+from ..providers.aliyun import (
+    IMAGE_IMPORT_ARCHITECTURES,
+    IMAGE_IMPORT_FORMATS,
+    IMAGE_IMPORT_OS_TYPES,
+    IMAGE_IMPORT_PLATFORMS,
+)
 from ..providers.base import ProviderError
 
 log = logging.getLogger(__name__)
@@ -349,6 +358,70 @@ def create_image(
     except Exception as exc:
         log.exception("阿里云创建镜像异常")
         return err(3100, f"创建失败：{str(exc)[:200]}", status=500)
+
+
+class ImageImportIn(BaseModel):
+    tenant_id: int
+    region_id: str | None = None  # 导入地域，须与 OSS Bucket 同地域；不填用租户默认
+    image_name: str = ""
+    oss_bucket: str = ""
+    oss_object: str = ""
+    format: str = "QCOW2"  # RAW / VHD / QCOW2 / VMDK
+    platform: str = "Others Linux"
+    architecture: str = "x86_64"  # i386 / x86_64 / arm64
+    os_type: str = "linux"  # linux / windows
+    disk_image_size: int | None = None  # GiB，1~2048，不填由阿里云按镜像文件定
+    role_name: str | None = None  # 不填默认 AliyunECSImageImportDefaultRole
+
+
+@router.post("/images/import", summary="导入镜像（ImportImage，从同地域 OSS 镜像文件）")
+def import_image(
+    body: ImageImportIn,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # 必填校验先于租户查询：缺参直接报清，不打阿里云
+    for field, label in (("image_name", "镜像名"), ("oss_bucket", "OSS Bucket"),
+                         ("oss_object", "OSS 对象 key")):
+        if not (getattr(body, field) or "").strip():
+            return err(3002, f"{label}（{field}）不能为空", status=400)
+    # 枚举校验同样先行（与 provider 组装层同一套常量，防两处漂移）
+    if (body.format or "").strip().upper() not in IMAGE_IMPORT_FORMATS:
+        return err(3002, f"镜像格式须为 {'/'.join(IMAGE_IMPORT_FORMATS)} 之一，收到：{body.format!r}", status=400)
+    if (body.architecture or "").strip() not in IMAGE_IMPORT_ARCHITECTURES:
+        return err(3002, f"架构须为 {'/'.join(IMAGE_IMPORT_ARCHITECTURES)} 之一，收到：{body.architecture!r}", status=400)
+    if (body.os_type or "").strip().lower() not in IMAGE_IMPORT_OS_TYPES:
+        return err(3002, f"系统类型须为 linux 或 windows，收到：{body.os_type!r}", status=400)
+    if (body.platform or "").strip() not in IMAGE_IMPORT_PLATFORMS:
+        return err(3002, f"平台不在阿里云支持列表内：{body.platform!r}", status=400)
+    if body.disk_image_size is not None and not (1 <= body.disk_image_size <= 2048):
+        return err(3002, "磁盘大小（GiB）须在 1~2048 之间", status=400)
+    p, e = _get_aliyun(db, body.tenant_id)
+    if e:
+        return e
+    try:
+        r = p.import_image(
+            image_name=body.image_name.strip(),
+            oss_bucket=body.oss_bucket.strip(),
+            oss_object=body.oss_object.strip(),
+            image_format=body.format,
+            platform=body.platform,
+            architecture=body.architecture,
+            os_type=body.os_type,
+            disk_image_size=body.disk_image_size,
+            role_name=body.role_name,
+            region_id=body.region_id,
+        )
+    except ProviderError as exc:
+        # 含格式/架构等枚举校验（3002）与阿里云原样错误（含角色未授权引导）
+        return _handle(exc)
+    except Exception as exc:
+        log.exception("阿里云导入镜像异常")
+        return err(3100, f"导入失败：{str(exc)[:300]}", status=500)
+    write_log(db, user.id, "aliyun.image_import",
+              f"导入镜像 {r.get('image_id')}（{body.image_name.strip()}，"
+              f"来源 {body.oss_bucket.strip()}/{body.oss_object.strip()}，任务 {r.get('task_id')}）")
+    return ok(r)
 
 
 @router.delete("/images/{image_id}", summary="删除自定义镜像")
@@ -1182,7 +1255,52 @@ def get_oss_download_url(
         return err(3100, f"生成失败：{str(exc)[:200]}", status=500)
 
 
-@router.post("/oss/buckets/{bucket_name}/upload", summary="上传文件到 OSS Bucket")
+# ---- OSS 分片上传会话 ----
+# 方案：前端切分片（16 MiB/片）逐片传后端，后端 oss2 upload_part 转发，
+# 最后 complete 合并；任一步失败前端调 abort，后端 abort 清掉已传分片不留残留。
+# 会话只存进程内存（单后端容器）：{session_id: {...parts: {编号: etag}}}，
+# TTL 24 小时；每次 initiate 时顺带清理过期会话并对其 OSS 分片做 abort。
+# 后端重启会丢会话（前端报错后重新上传即可），OSS 侧残留分片靠过期清理/
+# Bucket 生命周期兜底——这是内存会话的已知代价，换来不加表不迁移。
+OSS_PART_SIZE = 16 * 1024 * 1024  # 16 MiB/片（nginx client_max_body_size 须大于此，配 32m）
+OSS_MAX_PARTS = 10000  # OSS 分片上传分片数上限
+OSS_MAX_UPLOAD_SIZE = OSS_PART_SIZE * OSS_MAX_PARTS  # 156 GiB
+OSS_DIRECT_UPLOAD_MAX = OSS_PART_SIZE  # 单次直传只收一片以内，大文件走分片
+_OSS_SESSION_TTL = 24 * 3600
+_oss_sessions: dict[str, dict] = {}
+_oss_sessions_lock = threading.Lock()
+
+
+def _oss_sweep_expired(p, tenant_id: int) -> None:
+    """清理本租户过期分片会话并 abort 其 OSS 分片（best-effort，失败只记日志）。
+    异租户会话不动，留待其下次 initiate 时用自己的凭证清理。"""
+    now = time.time()
+    with _oss_sessions_lock:
+        expired = [sid for sid, s in _oss_sessions.items()
+                   if s["expires_at"] <= now and s["tenant_id"] == tenant_id]
+        sessions = [_oss_sessions.pop(sid) for sid in expired]
+    for s in sessions:
+        try:
+            p.abort_multipart_upload(s["bucket"], s["key"], s["upload_id"], s["region_id"])
+        except Exception:
+            log.warning("过期 OSS 分片会话 abort 失败：%s/%s", s["bucket"], s["key"])
+
+
+def _oss_get_session(session_id: str, tenant_id: int, bucket_name: str, user_id: int):
+    """取会话并校验归属（租户/Bucket/用户）；过期则删并返回 None。"""
+    with _oss_sessions_lock:
+        s = _oss_sessions.get(session_id)
+        if s is None:
+            return None
+        if s["expires_at"] <= time.time():
+            _oss_sessions.pop(session_id, None)
+            return None
+        if s["tenant_id"] != tenant_id or s["bucket"] != bucket_name or s["user_id"] != user_id:
+            return None
+        return s
+
+
+@router.post("/oss/buckets/{bucket_name}/upload", summary="上传文件到 OSS Bucket（小文件直传，≤16 MiB）")
 async def upload_oss_object(
     bucket_name: str,
     tenant_id: int = Query(description="租户 ID（必填）"),
@@ -1198,7 +1316,11 @@ async def upload_oss_object(
     filename = (file.filename or "unnamed").strip() or "unnamed"
     key = f"{prefix.rstrip('/')}/{filename}" if prefix else filename
     try:
-        data = await file.read()
+        # 多读 1 字节判超限：直传整文件进内存，只允许一片大小，大文件走分片接口
+        data = await file.read(OSS_DIRECT_UPLOAD_MAX + 1)
+        if len(data) > OSS_DIRECT_UPLOAD_MAX:
+            return err(3002, f"文件超过 {OSS_DIRECT_UPLOAD_MAX // 1024 // 1024} MiB，"
+                             "请使用分片上传（upload/initiate）", status=400)
         size = len(data)
         r = p.put_object(bucket_name, key, data, region_id)
     except ProviderError as exc:
@@ -1208,6 +1330,167 @@ async def upload_oss_object(
         return err(3100, f"上传失败：{str(exc)[:200]}", status=500)
     write_log(db, user.id, "aliyun.oss_object_upload", f"上传 OSS 文件 {bucket_name}/{key}（{size} 字节）")
     return ok(r)
+
+
+class OssUploadInitiateIn(BaseModel):
+    tenant_id: int
+    filename: str = ""
+    prefix: str = ""
+    total_size: int = 0
+    region_id: str | None = None
+
+
+@router.post("/oss/buckets/{bucket_name}/upload/initiate", summary="OSS 分片上传：初始化")
+def initiate_oss_upload(
+    bucket_name: str,
+    body: OssUploadInitiateIn,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    filename = (body.filename or "").strip()
+    if not filename:
+        return err(3002, "文件名（filename）不能为空", status=400)
+    if body.total_size <= 0:
+        return err(3002, "文件大小（total_size）必须大于 0", status=400)
+    if body.total_size > OSS_MAX_UPLOAD_SIZE:
+        return err(3002, f"文件超过分片上传上限 {OSS_MAX_UPLOAD_SIZE // 1024 // 1024 // 1024} GiB"
+                         f"（{OSS_PART_SIZE // 1024 // 1024} MiB/片 × {OSS_MAX_PARTS} 片）", status=400)
+    p, e = _get_aliyun(db, body.tenant_id)
+    if e:
+        return e
+    _oss_sweep_expired(p, body.tenant_id)
+    key = f"{body.prefix.rstrip('/')}/{filename}" if body.prefix else filename
+    try:
+        upload_id = p.initiate_multipart_upload(bucket_name, key, body.region_id)
+    except ProviderError as exc:
+        return _handle(exc)
+    except Exception as exc:
+        log.exception("阿里云 OSS 分片初始化异常")
+        return err(3100, f"分片上传初始化失败：{str(exc)[:200]}", status=500)
+    part_count = (body.total_size + OSS_PART_SIZE - 1) // OSS_PART_SIZE
+    session_id = uuid.uuid4().hex
+    with _oss_sessions_lock:
+        _oss_sessions[session_id] = {
+            "tenant_id": body.tenant_id, "bucket": bucket_name, "key": key,
+            "region_id": body.region_id, "upload_id": upload_id,
+            "total_size": body.total_size, "part_count": part_count,
+            "parts": {}, "user_id": user.id,
+            "expires_at": time.time() + _OSS_SESSION_TTL,
+        }
+    return ok({
+        "upload_session_id": session_id, "key": key,
+        "part_size": OSS_PART_SIZE, "part_count": part_count,
+        "total_size": body.total_size,
+    })
+
+
+@router.post("/oss/buckets/{bucket_name}/upload/part", summary="OSS 分片上传：上传单个分片")
+async def upload_oss_part(
+    bucket_name: str,
+    tenant_id: int = Query(description="租户 ID（必填）"),
+    upload_session_id: str = Query(description="initiate 返回的会话 ID"),
+    part_number: int = Query(description="分片编号，从 1 开始"),
+    file: UploadFile = File(description="分片内容"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    s = _oss_get_session(upload_session_id, tenant_id, bucket_name, user.id)
+    if s is None:
+        return err(3002, "分片上传会话不存在或已过期，请重新开始上传", status=400)
+    if not (1 <= part_number <= s["part_count"]):
+        return err(3002, f"分片编号须在 1~{s['part_count']} 之间，收到 {part_number}", status=400)
+    expected = (OSS_PART_SIZE if part_number < s["part_count"]
+                else s["total_size"] - OSS_PART_SIZE * (s["part_count"] - 1))
+    data = await file.read(expected + 1)
+    if len(data) != expected:
+        return err(3002, f"分片 {part_number} 大小应为 {expected} 字节，收到 {len(data)} 字节",
+                   status=400)
+    p, e = _get_aliyun(db, tenant_id)
+    if e:
+        return e
+    try:
+        etag = p.upload_part(bucket_name, s["key"], s["upload_id"], part_number,
+                             data, s["region_id"])
+    except ProviderError as exc:
+        return _handle(exc)
+    except Exception as exc:
+        log.exception("阿里云 OSS 分片上传异常")
+        return err(3100, f"分片 {part_number} 上传失败：{str(exc)[:200]}", status=500)
+    with _oss_sessions_lock:
+        if upload_session_id in _oss_sessions:
+            _oss_sessions[upload_session_id]["parts"][part_number] = etag
+    return ok({"part_number": part_number, "etag": etag,
+               "uploaded_parts": len(s["parts"])})
+
+
+class OssUploadFinishIn(BaseModel):
+    tenant_id: int
+    upload_session_id: str = ""
+
+
+@router.post("/oss/buckets/{bucket_name}/upload/complete", summary="OSS 分片上传：合并分片")
+def complete_oss_upload(
+    bucket_name: str,
+    body: OssUploadFinishIn,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    s = _oss_get_session(body.upload_session_id, body.tenant_id, bucket_name, user.id)
+    if s is None:
+        return err(3002, "分片上传会话不存在或已过期，请重新开始上传", status=400)
+    missing = [n for n in range(1, s["part_count"] + 1) if n not in s["parts"]]
+    if missing:
+        return err(3002, f"还有 {len(missing)} 个分片未上传（首个缺失：第 {missing[0]} 片），"
+                         "不能合并", status=400)
+    p, e = _get_aliyun(db, body.tenant_id)
+    if e:
+        return e
+    try:
+        r = p.complete_multipart_upload(
+            bucket_name, s["key"], s["upload_id"],
+            [(n, s["parts"][n]) for n in range(1, s["part_count"] + 1)], s["region_id"])
+    except ProviderError as exc:
+        # 合并失败：abort 清理已传分片，不留残留，会话一并销毁
+        try:
+            p.abort_multipart_upload(bucket_name, s["key"], s["upload_id"], s["region_id"])
+        except Exception:
+            log.warning("合并失败后 abort OSS 分片也失败：%s/%s", bucket_name, s["key"])
+        with _oss_sessions_lock:
+            _oss_sessions.pop(body.upload_session_id, None)
+        return _handle(exc)
+    except Exception as exc:
+        log.exception("阿里云 OSS 分片合并异常")
+        return err(3100, f"分片合并失败：{str(exc)[:200]}", status=500)
+    with _oss_sessions_lock:
+        _oss_sessions.pop(body.upload_session_id, None)
+    write_log(db, user.id, "aliyun.oss_object_upload",
+              f"上传 OSS 文件 {bucket_name}/{s['key']}（{s['total_size']} 字节，分片 {s['part_count']} 片）")
+    return ok({**r, "size": s["total_size"], "part_count": s["part_count"]})
+
+
+@router.post("/oss/buckets/{bucket_name}/upload/abort", summary="OSS 分片上传：取消并清理分片")
+def abort_oss_upload(
+    bucket_name: str,
+    body: OssUploadFinishIn,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    s = _oss_get_session(body.upload_session_id, body.tenant_id, bucket_name, user.id)
+    if s is None:
+        return ok({"aborted": False})  # 幂等：会话已没了视为已清理
+    p, e = _get_aliyun(db, body.tenant_id)
+    if e:
+        return e
+    try:
+        p.abort_multipart_upload(bucket_name, s["key"], s["upload_id"], s["region_id"])
+    except ProviderError as exc:
+        return _handle(exc)
+    except Exception as exc:
+        log.exception("阿里云 OSS 分片取消异常")
+        return err(3100, f"取消分片上传失败：{str(exc)[:200]}", status=500)
+    with _oss_sessions_lock:
+        _oss_sessions.pop(body.upload_session_id, None)
+    return ok({"aborted": True, "key": s["key"]})
 
 
 # ---------------- RDS 数据库 ----------------
