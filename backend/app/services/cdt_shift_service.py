@@ -305,9 +305,9 @@ def validate_member_for_mode(rotation_mode: str, hours: float | None,
 
 # ---------------- 通知 ----------------
 
-def _notify(db: Session, tenant: models.Tenant, title: str, body: str) -> None:
+def _notify(db: Session, tenant: models.Tenant, title: str, body: str, event: str) -> None:
     try:
-        send_to_all(title, body)
+        send_to_all(title, body, event=event)
     except Exception:  # noqa: BLE001 通知失败不影响换班流程
         log.warning("CDT 换班通知发送异常 tenant_id=%s title=%s", tenant.id, title, exc_info=True)
 
@@ -316,7 +316,8 @@ def _notify_shift_done(db: Session, tenant: models.Tenant, group: models.ShiftGr
                        old_name: str, new_name: str) -> None:
     _notify(db, tenant, "CDT 换班完成",
             f"租户：{tenant.name}\n换班组：{group.name}\n"
-            f"当班已由 {old_name} 换为 {new_name}\n处理：新当班已确认运行，旧当班已停机，DNS 已同步")
+            f"当班已由 {old_name} 换为 {new_name}\n处理：新当班已确认运行，旧当班已停机，DNS 已同步",
+            event="shift")
 
 
 def _notify_failover(db: Session, tenant: models.Tenant, group: models.ShiftGroup,
@@ -324,14 +325,16 @@ def _notify_failover(db: Session, tenant: models.Tenant, group: models.ShiftGrou
     why = "当班实例流量超限" if reason == "traffic" else "当班实例连续开机失败"
     _notify(db, tenant, "CDT 换班故障转移",
             f"租户：{tenant.name}\n换班组：{group.name}\n"
-            f"{why}：{failed_name} 已被判为不可用\n处理：已安排 {new_name} 接替当班（粘性代班，本班次内不再换回）")
+            f"{why}：{failed_name} 已被判为不可用\n处理：已安排 {new_name} 接替当班（粘性代班，本班次内不再换回）",
+            event="failover")
 
 
 def _notify_breaker(db: Session, tenant: models.Tenant, group: models.ShiftGroup,
                     reason: str) -> None:
     _notify(db, tenant, "CDT 换班熔断",
             f"租户：{tenant.name}\n换班组：{group.name}\n"
-            f"熔断原因：{reason}\n处理：组内已无可用成员，换班已暂停，请人工检查后在面板重置熔断")
+            f"熔断原因：{reason}\n处理：组内已无可用成员，换班已暂停，请人工检查后在面板重置熔断",
+            event="breaker")
 
 
 # ---------------- 手动换班 / 熔断重置 ----------------

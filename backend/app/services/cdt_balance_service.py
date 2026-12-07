@@ -19,6 +19,11 @@
   确认轮询，与 Batch 3/4/5 一致）。
 - 一台实例最多只属于一个流程（保活 / 一个换班组 / 一个均衡组），互斥校验见
   cdt_keepalive_service.instance_in_group 与建成员时的校验。
+- 成员“下班后”设置 off_duty_action：'stop'（默认）被换下来后停机，
+  'keep_running' 被换下来后保持运行。切换收尾与“多台在跑”纠正只停 'stop'
+  的成员；流量保护超限停机不读此字段（保护最高优先级，照停）。建组时不做
+  状态摆正。手动切换跳过差值阈值与 min_duty，其余守卫（超限/读数未知/
+  实例不存在）与切换顺序不变，完成通知仍走 balance 类别。
 """
 import logging
 from datetime import datetime, timedelta
@@ -53,6 +58,9 @@ MIN_DUTY_MINUTES = 30
 SWITCH_START_ATTEMPTS = 3
 # 耗尽复查间隔（秒）：进入耗尽后每小时复查一次，不刷评估、不重复通知
 EXHAUSTED_RETRY_SEC = 3600
+# 成员“下班后”动作：stop 被换下来后停机（默认）/ keep_running 保持运行
+OFF_DUTY_ACTIONS = ("stop", "keep_running")
+DEFAULT_OFF_DUTY_ACTION = "stop"
 
 # 组阶段：idle 空闲 / evaluating 评估中 / switching 切换中 / exhausted 耗尽 / disabled 已停用
 BALANCE_PHASES = ("idle", "evaluating", "switching", "exhausted", "disabled")
@@ -117,31 +125,59 @@ def validate_member_account(db: Session, group_id: int, tenant_id: int) -> str |
     return None
 
 
+def validate_off_duty_action(value: str | None) -> str | None:
+    """校验成员“下班后”动作，返回错误文案（合法/未传返回 None）。"""
+    if value is not None and value not in OFF_DUTY_ACTIONS:
+        return "下班后动作须为 stop（停机）或 keep_running（保持运行）"
+    return None
+
+
+def off_duty_action_of(member: models.BalanceMember) -> str:
+    """成员的下班后动作（老数据为空/未知值一律按默认停机处理）。"""
+    return "keep_running" if getattr(member, "off_duty_action", None) == "keep_running" else "stop"
+
+
+class ManualSwitchError(ValueError):
+    """手动切换被拒绝：带业务错误码与 HTTP 状态，路由层原样返回，不静默。"""
+
+    def __init__(self, message: str, code: int = 3002, status: int = 400):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
 # ---------------- 通知 ----------------
 
-def _notify(db: Session, tenant: models.Tenant, title: str, body: str) -> None:
+def _notify(db: Session, tenant: models.Tenant, title: str, body: str, event: str) -> None:
     try:
-        send_to_all(title, body)
+        send_to_all(title, body, event=event)
     except Exception:  # noqa: BLE001 通知失败不影响均衡流程
         log.warning("CDT 均衡通知发送异常 tenant_id=%s title=%s", tenant.id, title, exc_info=True)
 
 
 def _notify_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup,
                    old_name: str, new_name: str,
-                   old_used: float | None, new_used: float | None) -> None:
+                   old_used: float | None, new_used: float | None,
+                   kept_running: list[str] | None = None) -> None:
     old_part = f"（当月已用 {old_used:.2f} GB）" if old_used is not None else "（当月已用读数未知）"
     new_part = f"（当月已用 {new_used:.2f} GB）" if new_used is not None else "（当月已用读数未知）"
+    if kept_running:
+        handling = (f"新当班已确认运行，DNS 已同步；{'、'.join(kept_running)} "
+                    f"按「下班后保持运行」未停机，其余下班成员已按设置停机")
+    else:
+        handling = "新当班已确认运行，旧当班已停机，DNS 已同步"
     _notify(db, tenant, "CDT 流量均衡切换",
             f"租户：{tenant.name}\n均衡组：{group.name}\n"
             f"当班已由 {old_name}{old_part}换为 {new_name}{new_part}\n"
-            f"处理：新当班已确认运行，旧当班已停机，DNS 已同步")
+            f"处理：{handling}", event="balance")
 
 
 def _notify_exhausted(db: Session, tenant: models.Tenant, group: models.BalanceGroup,
                       reason: str) -> None:
     _notify(db, tenant, "CDT 流量均衡耗尽",
             f"租户：{tenant.name}\n均衡组：{group.name}\n"
-            f"耗尽原因：{reason}\n处理：组内已无可用成员，均衡已暂停，每小时复查一次，请人工检查后重置")
+            f"耗尽原因：{reason}\n处理：组内已无可用成员，均衡已暂停，每小时复查一次，请人工检查后重置",
+            event="balance_error")
 
 
 # ---------------- 流量 ----------------
@@ -261,11 +297,30 @@ def group_phase(db: Session, group: models.BalanceGroup) -> str:
     return "idle"
 
 
+def _pick_duty(group: models.BalanceGroup,
+               running: list[tuple[models.BalanceMember, dict]],
+               ) -> models.BalanceMember | None:
+    """多台在跑时谁是当班：优先引擎记录的当班（running_instance_id）；
+    记录的当班没在跑时，优先下班后停机的在跑成员（它在跑多半就是当班，
+    保持运行的成员在跑不代表当班），再按流量最低、顺序取。"""
+    if not running:
+        return None
+    for member, _traffic in running:
+        if member.instance_id == group.running_instance_id:
+            return member
+    stop_running = [(m, t) for m, t in running if off_duty_action_of(m) == "stop"]
+    pool = stop_running or running
+    pool = sorted(pool, key=lambda x: (x[1]["used_gb"] if x[1]["readable"] else float("inf"),
+                                       x[0].position))
+    return pool[0][0]
+
+
 def current_running_instance(db: Session, group: models.BalanceGroup,
                              ) -> tuple[str | None, int | None, str]:
-    """给 DDNS 用：组内此刻在跑的成员。(instance_id, tenant_id, 拿不到的原因）。
+    """给 DDNS 用：组内此刻的当班成员。(instance_id, tenant_id, 拿不到的原因）。
 
-    多台在跑时取流量最低的那台（读不到流量时取顺序第一台）；没有在跑的返回 None。
+    当班判定见 _pick_duty：下班后保持运行的待机成员即使在跑、流量更低，
+    也不抢当班（域名只指当班）。没有在跑的返回 None。
     """
     members = active_members(db, group.id)
     if not members:
@@ -280,9 +335,8 @@ def current_running_instance(db: Session, group: models.BalanceGroup,
             running.append((member, traffic))
     if not running:
         return None, None, "均衡组内无在跑成员"
-    running.sort(key=lambda x: (x[1]["used_gb"] if x[1]["readable"] else float("inf"),
-                                x[0].position))
-    member = running[0][0]
+    member = _pick_duty(group, running)
+    assert member is not None
     return member.instance_id, member.tenant_id, ""
 
 
@@ -322,12 +376,14 @@ def _trip_exhausted(db: Session, tenant: models.Tenant, group: models.BalanceGro
 def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup,
                   run: models.BalanceRun, members: list[models.BalanceMember],
                   providers: dict, instances: dict, tenants: dict,
-                  protections: dict, now_ts: int) -> str:
+                  protections: dict, now_ts: int, *, lock_target: bool = False) -> str:
     """推进一次进行中的切换。返回：settled / started / awaiting / start_failed /
     error（放弃本轮切换，下一评估点重试）。
 
-    目标已 Running → 停掉其他在跑的成员，结算；目标中间态 → 等；目标已停 →
-    先过开机守卫（超限直接换下一个可用候选），开机失败 3 次放弃。
+    目标已 Running → 同步 DDNS、按“下班后”设置处理其他成员，结算；目标中间态
+    → 等；目标已停 → 先过开机守卫（超限直接换下一个可用候选），开机失败 3 次
+    放弃。lock_target=True（手动指定目标时）不换候选：目标不可用就明确报错，
+    不悄悄切到另一台。
     """
     target_id = run.target_instance_id
     target = next((m for m in members if m.instance_id == target_id), None)
@@ -338,6 +394,11 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
         return "error"
     inst = instances.get(target.tenant_id, {}).get(target_id)
     if inst is None:
+        if lock_target:
+            run.phase = "error"
+            run.notes = "手动切换目标实例不存在（可能已释放），已取消本次手动切换"
+            db.flush()
+            return "error"
         # 目标实例已释放：换下一个可用候选；没有就放弃。
         nxt = _pick_lowest_usable(db, members, tenants, protections, instances,
                                   exclude={target_id})
@@ -350,7 +411,7 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
         run.start_attempts = 0
         db.flush()
         return _drive_switch(db, tenant, group, run, members, providers, instances,
-                             tenants, protections, now_ts)
+                             tenants, protections, now_ts, lock_target=lock_target)
     status = inst.status
     if status == ProviderStatus.RUNNING:
         return _settle_switch(db, tenant, group, run, target, members, instances,
@@ -359,6 +420,11 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
         return "awaiting"
     if status in (ProviderStatus.STOPPED, ProviderStatus.TERMINATED):
         if status == ProviderStatus.TERMINATED:
+            if lock_target:
+                run.phase = "error"
+                run.notes = "手动切换目标实例已释放，已取消本次手动切换"
+                db.flush()
+                return "error"
             # 已释放的实例开不起来：直接换下一个候选，不烧开机尝试。
             nxt = _pick_lowest_usable(db, members, tenants, protections, instances,
                                       exclude={target_id})
@@ -371,7 +437,7 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
             run.start_attempts = 0
             db.flush()
             return _drive_switch(db, tenant, group, run, members, providers, instances,
-                                 tenants, protections, now_ts)
+                                 tenants, protections, now_ts, lock_target=lock_target)
         # 开机前先过超限守卫（与手动开机同款判定）：拒绝就换下一个候选。
         provider = providers.get(target.tenant_id)
         if provider is None:
@@ -382,6 +448,11 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
         allowed, _reason = cdt_protection_service.check_manual_start(
             db, tenants[target.tenant_id], provider, target_id)
         if not allowed:
+            if lock_target:
+                run.phase = "error"
+                run.notes = f"手动切换目标流量已超限，已取消本次手动切换：{_reason}"[:500]
+                db.flush()
+                return "error"
             log.info("CDT 均衡切换目标超限让位 tenant_id=%s group_id=%s instance=%s",
                      target.tenant_id, group.id, target_id)
             nxt = _pick_lowest_usable(db, members, tenants, protections, instances,
@@ -395,7 +466,8 @@ def _drive_switch(db: Session, tenant: models.Tenant, group: models.BalanceGroup
             run.start_attempts = 0
             db.flush()
             return _drive_switch(db, tenant, group, run, members, providers,
-                                 instances, tenants, protections, now_ts)
+                                 instances, tenants, protections, now_ts,
+                                 lock_target=lock_target)
         if run.start_attempts >= SWITCH_START_ATTEMPTS:
             run.phase = "error"
             run.notes = f"切换目标开机失败 {run.start_attempts} 次，放弃本轮切换，下一评估点重试"
@@ -435,18 +507,38 @@ def _settle_switch(db: Session, tenant: models.Tenant, group: models.BalanceGrou
                    members: list[models.BalanceMember], instances: dict,
                    providers: dict, tenants: dict, protections: dict,
                    now_ts: int) -> str:
-    """目标已 Running：停掉其他在跑的成员，结算本轮切换，最后同步 DDNS。
+    """目标已 Running：先记新当班并同步 DDNS，再按“下班后”设置处理其余成员
+    （只停 off_duty_action='stop' 的，'keep_running' 的不动），最后结算。
 
-    停旧当班失败时不结算（phase 保持 switching，下轮重试停机），避免双跑被
-    记成已完成。切换完成通知只在真正发生过切换时发一次。
+    停机失败时不结算（phase 保持 switching，下轮重试停机），避免双跑被记成
+    已完成；当班已记为目标、DDNS 已切过去，重试只补停机。切换完成通知只在
+    真正发生过切换时发一次，走 balance 类别。
     """
+    old_id = run.running_instance_id
+    old_member = next((m for m in members if m.instance_id == old_id), None)
+    old_name = (old_member.instance_name or old_member.instance_id) if old_member else "上一台"
+    # 先把当班记为目标并提交：DDNS 核查走新会话读库，不提交它看到的还是旧当班，
+    # 手动切到用量更高的指定成员 / 有保持运行的低流量待机时域名会被指回去。
+    group.running_instance_id = target.instance_id
+    group.running_since = now_ts
+    db.flush()
+    db.commit()
+    try:
+        cdt_dns_service.force_verify_dns_for_balance(group.id)
+    except Exception:  # noqa: BLE001
+        log.warning("CDT 均衡结算后 DDNS 同步异常 tenant_id=%s group_id=%s",
+                    tenant.id, group.id, exc_info=True)
     stopped: list[str] = []
+    kept_running: list[str] = []
     stop_failed: list[str] = []
     for member in members:
         if member.instance_id == target.instance_id:
             continue
         inst = instances.get(member.tenant_id, {}).get(member.instance_id)
         if inst is None or inst.status != ProviderStatus.RUNNING:
+            continue
+        if off_duty_action_of(member) == "keep_running":
+            kept_running.append(member.instance_name or member.instance_id)
             continue
         provider = providers.get(member.tenant_id)
         if provider is None:
@@ -463,9 +555,6 @@ def _settle_switch(db: Session, tenant: models.Tenant, group: models.BalanceGrou
         run.notes = f"停旧当班失败：{'、'.join(stop_failed)}，下轮重试"[:500]
         db.flush()
         return "stop_failed"
-    old_id = run.running_instance_id
-    old_member = next((m for m in members if m.instance_id == old_id), None)
-    old_name = (old_member.instance_name or old_member.instance_id) if old_member else "上一台"
     # 通知里写两边的真实已用流量（读不到时写 None，文案里就不写数字，不编数）。
     old_used = None
     new_used = None
@@ -479,26 +568,21 @@ def _settle_switch(db: Session, tenant: models.Tenant, group: models.BalanceGrou
         new_used = new_traffic["used_gb"]
     run.phase = "settled"
     run.ended_at = now_ts
-    group.running_instance_id = target.instance_id
-    group.running_since = now_ts
     db.flush()
-    try:
-        cdt_dns_service.force_verify_dns_for_balance(group.id)
-    except Exception:  # noqa: BLE001
-        log.warning("CDT 均衡结算后 DDNS 同步异常 tenant_id=%s group_id=%s",
-                    tenant.id, group.id, exc_info=True)
+    kept_part = (f"，保持运行未停：{'、'.join(kept_running)}" if kept_running else "")
     if old_id and old_id != target.instance_id:
         # 真正发生过切换（旧当班换了人）：记审计 + 发一次切换通知。
         write_log(db, None, "aliyun.cdt_balance_switch",
                   f"CDT 流量均衡：{group.name} 当班已由 {old_name} 换为 "
                   f"{target.instance_name or target.instance_id}，已停旧当班："
-                  f"{'、'.join(stopped) if stopped else '无（旧当班已停）'}")
+                  f"{'、'.join(stopped) if stopped else '无（旧当班已停）'}{kept_part}")
         _notify_switch(db, tenant, group, old_name,
-                       target.instance_name or target.instance_id, old_used, new_used)
+                       target.instance_name or target.instance_id, old_used, new_used,
+                       kept_running=kept_running)
     else:
         write_log(db, None, "aliyun.cdt_balance_switch",
                   f"CDT 流量均衡：{group.name} 当班 {target.instance_name or target.instance_id}"
-                  f" 已拉起并确认运行（本轮无旧当班在跑，不发通知）")
+                  f" 已拉起并确认运行（本轮无旧当班在跑，不发通知）{kept_part}")
     return "settled"
 
 
@@ -606,18 +690,16 @@ def _evaluate(db: Session, owner: models.Tenant, group: models.BalanceGroup,
     running = [m for m in members
                if (instances.get(m.tenant_id, {}).get(m.instance_id) is not None
                    and instances[m.tenant_id][m.instance_id].status == ProviderStatus.RUNNING)]
-    run.running_instance_id = running[0].instance_id if running else ""
-    # 组内多台在跑：先恢复“只跑一台”的不变量——留流量最低的那台，停掉其余。
-    # （读不到流量时留顺序第一台。）切换决策随后按留下的这台算。
+    # 组内多台在跑：先纠正到只留当班一台——当班判定见 _pick_duty（保持运行的
+    # 待机不抢当班），其余只停下班后停机的，保持运行的不动。切换决策随后按
+    # 当班算。
     if len(running) > 1:
-        keeper = min(
-            running,
-            key=lambda m: (traffic[m.instance_id]["used_gb"]
-                           if traffic[m.instance_id]["readable"] else float("inf"),
-                           m.position),
-        )
+        keeper = _pick_duty(group, [(m, traffic[m.instance_id]) for m in running])
+        assert keeper is not None
         for extra in running:
             if extra.instance_id == keeper.instance_id:
+                continue
+            if off_duty_action_of(extra) == "keep_running":
                 continue
             provider = providers.get(extra.tenant_id)
             if provider is None:
@@ -632,6 +714,7 @@ def _evaluate(db: Session, owner: models.Tenant, group: models.BalanceGroup,
                 log.warning("CDT 均衡停多余在跑成员失败 group_id=%s instance=%s: %s",
                             group.id, extra.instance_id, exc.message)
         running = [keeper]
+    run.running_instance_id = running[0].instance_id if running else ""
     usable = [m for m in members
               if traffic[m.instance_id]["readable"]
               and not traffic[m.instance_id]["over_limit"]
@@ -756,6 +839,107 @@ def evaluate_group_now(db: Session, group: models.BalanceGroup) -> str:
     return _reconcile_group(db, group, datetime.now(_SHANGHAI), force=True)
 
 
+def manual_switch(db: Session, group: models.BalanceGroup,
+                  member_id: int | None = None) -> dict:
+    """手动切换：跳过差值阈值与 min_duty，立即切到指定成员（member_id）或
+    用量最少的可用成员（不传）。其余走现有切换顺序（拉起目标等 Running →
+    同步 DDNS → 按下班后设置处理其余成员 → 结算），完成通知走 balance 类别。
+
+    拒绝情形抛 ManualSwitchError（带错误码），不静默：组停用/耗尽、正在切换、
+    目标不存在或不属于该组、目标停用、目标已是当班、无可用成员、目标超限/
+    读数未知/实例不存在。调用方负责 commit 与发起审计。
+    返回 {action, target, note}，action 同 _drive_switch 的返回值。
+    """
+    if not group.enabled:
+        raise ManualSwitchError("均衡组已停用，请先启用再手动切换")
+    if group.exhausted:
+        raise ManualSwitchError("均衡组已耗尽（熔断），请先重置耗尽再手动切换")
+    open_run = _open_switch_run(db, group.id)
+    if open_run is not None:
+        raise ManualSwitchError(
+            f"均衡组正在切换中（目标 {open_run.target_instance_id}），请等本轮切换完成后再手动切换")
+    specified: models.BalanceMember | None = None
+    if member_id is not None:
+        specified = db.get(models.BalanceMember, member_id)
+        if specified is None or specified.group_id != group.id:
+            raise ManualSwitchError("目标成员不存在或不属于该均衡组", code=3004, status=404)
+        if not specified.enabled:
+            raise ManualSwitchError(
+                f"目标成员 {specified.instance_name or specified.instance_id} 已停用"
+                f"（退出轮换），请先启用再手动切换")
+    members = active_members(db, group.id)
+    if not members:
+        raise ManualSwitchError("均衡组无启用成员，无法手动切换")
+    now_sh = datetime.now(_SHANGHAI)
+    now_ts = int(now_sh.timestamp())
+    providers, instances, tenants = _load_context(db, group)
+    protections = _load_protections(db, {m.tenant_id for m in members})
+    traffic = {m.instance_id: _member_traffic(db, m, tenants.get(m.tenant_id), protections)
+               for m in members}
+    running = [(m, traffic[m.instance_id]) for m in members
+               if (instances.get(m.tenant_id, {}).get(m.instance_id) is not None
+                   and instances[m.tenant_id][m.instance_id].status == ProviderStatus.RUNNING)]
+    duty = _pick_duty(group, running)
+    if specified is not None:
+        target = specified
+        inst = instances.get(target.tenant_id, {}).get(target.instance_id)
+        name = target.instance_name or target.instance_id
+        if inst is None or inst.status == ProviderStatus.TERMINATED:
+            raise ManualSwitchError(f"目标成员 {name} 的实例不存在（可能已释放），无法手动切换")
+        t = traffic[target.instance_id]
+        if not t["readable"]:
+            raise ManualSwitchError(
+                f"目标成员 {name} 当月无可用流量读数，无法确认未超限，暂不能手动切换")
+        if t["over_limit"]:
+            raise ManualSwitchError(f"目标成员 {name} 流量已超限，不能手动切换到该成员")
+    else:
+        picked = _pick_lowest_usable(db, members, tenants, protections, instances)
+        if picked is None:
+            if all(not traffic[m.instance_id]["readable"] for m in members):
+                raise ManualSwitchError("无可用成员（全部成员当月无可用流量读数），无法手动切换")
+            raise ManualSwitchError(
+                "无可用成员（全部超限 / 实例不存在 / 已释放），无法手动切换")
+        target = picked
+    if duty is not None and target.instance_id == duty.instance_id:
+        if specified is not None:
+            raise ManualSwitchError(
+                f"目标成员 {target.instance_name or target.instance_id} 已是当班，无需切换")
+        raise ManualSwitchError(
+            f"当班 {duty.instance_name or duty.instance_id} 已是用量最少的可用成员，无需切换")
+    # 复用当前评估整点的 run 行（同手动立即评估），并记下已评估点：
+    # 手动切换算本周期的一次干预，本周期不再自动评估。
+    slot = eval_slot(now_sh, group.eval_period_hours)
+    run = _get_run(db, group.id, slot)
+    if run is None:
+        run = models.BalanceRun(group_id=group.id, slot=slot)
+        db.add(run)
+    run.phase = "switching"
+    run.running_instance_id = duty.instance_id if duty is not None else ""
+    run.target_instance_id = target.instance_id
+    run.start_attempts = 0
+    run.started_at = now_ts
+    run.ended_at = None
+    run.notes = (f"手动切换到 {target.instance_name or target.instance_id}"
+                 f"（跳过差值阈值与最短当班判定）")
+    group.last_eval_slot = slot
+    db.flush()
+    owner = db.get(models.Tenant, group.tenant_id)
+    action = _drive_switch(db, owner, group, run, members, providers, instances,
+                           tenants, protections, now_ts,
+                           lock_target=specified is not None)
+    # 目标可能在推进中被换成其他候选（仅未指定目标时）：以 run 记录为准。
+    actual = next((m for m in members if m.instance_id == run.target_instance_id), target)
+    notes = {
+        "settled": f"已切换到 {actual.instance_name or actual.instance_id} 并结算",
+        "started": f"已下发开机 {actual.instance_name or actual.instance_id}，等它运行后自动停旧当班并结算",
+        "awaiting": f"切换进行中，等待 {actual.instance_name or actual.instance_id} 运行",
+        "start_failed": f"{actual.instance_name or actual.instance_id} 开机失败，下一轮自动重试",
+        "stop_failed": run.notes or "停旧当班失败，下一轮重试",
+        "error": run.notes or "手动切换已取消",
+    }
+    return {"action": action, "target": actual, "note": notes.get(action, action)}
+
+
 # ---------------- 状态总览（给 GET 接口用） ----------------
 
 def _iso(v):
@@ -773,6 +957,7 @@ def _member_dict(member: models.BalanceMember, inst, traffic: dict,
         "region_id": member.region_id,
         "position": member.position,
         "enabled": bool(member.enabled),
+        "off_duty_action": off_duty_action_of(member),
         "instance_status": inst.status.value if inst is not None else None,
         "public_ip": inst.public_ip if inst is not None else None,
         "used_gb": traffic["used_gb"] if traffic["readable"] else None,
