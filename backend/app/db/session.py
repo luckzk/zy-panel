@@ -98,6 +98,7 @@ _MIGRATION_COLUMNS: dict[str, list[tuple[str, str]]] = {
     ],
     "balance_members": [
         ("region_id", "VARCHAR(64)"),
+        ("off_duty_action", "VARCHAR(16) DEFAULT 'stop'"),
     ],
 }
 

@@ -1941,6 +1941,12 @@ class BalanceMemberIn(BaseModel):
     position: int | None = None
     enabled: bool | None = None
     region_id: str | None = None  # 实例所在地域，不填用成员租户默认地域；加组后均衡按此地域执行
+    off_duty_action: str | None = None  # 下班后：stop 停机（默认）/ keep_running 保持运行
+
+
+class ManualSwitchIn(BaseModel):
+    tenant_id: int
+    member_id: int | None = None  # 不传 = 切到用量最少的可用成员
 
 
 @router.get("/balance-groups", summary="CDT 流量均衡组列表（含实时状态，只读）")
@@ -2061,6 +2067,9 @@ def add_balance_member(group_id: int, body: BalanceMemberIn,
     if not body.instance_id.strip():
         return err(3002, "instance_id 不能为空", status=400)
     from ..services import cdt_balance_service
+    off_err = cdt_balance_service.validate_off_duty_action(body.off_duty_action)
+    if off_err:
+        return err(3002, off_err, status=400)
     exists = (
         db.query(models.BalanceMember)
         .filter(models.BalanceMember.group_id == group_id,
@@ -2095,17 +2104,20 @@ def add_balance_member(group_id: int, body: BalanceMemberIn,
         position=body.position if body.position is not None else (max_pos[0] + 1 if max_pos else 0),
         enabled=True if body.enabled is None else body.enabled,
         region_id=body.region_id or tenant.region or None,
+        off_duty_action=body.off_duty_action or cdt_balance_service.DEFAULT_OFF_DUTY_ACTION,
     )
     db.add(member)
     db.commit()
     write_log(db, _user.id, "aliyun.cdt_balance_member_add",
               f"CDT 流量均衡：{inst.name}（{body.instance_id}，租户 {tenant.name}）"
-              f"已加入均衡组 {group.name}")
+              f"已加入均衡组 {group.name}"
+              f"（下班后：{'保持运行' if member.off_duty_action == 'keep_running' else '停机'}）")
     return ok({"id": member.id, "group_id": group_id, "instance_id": member.instance_id,
-               "instance_name": member.instance_name, "enabled": bool(member.enabled)})
+               "instance_name": member.instance_name, "enabled": bool(member.enabled),
+               "off_duty_action": member.off_duty_action})
 
 
-@router.put("/balance-groups/{group_id}/members/{member_id}", summary="更新均衡组成员（顺序/启用开关）")
+@router.put("/balance-groups/{group_id}/members/{member_id}", summary="更新均衡组成员（顺序/启用开关/下班后）")
 def update_balance_member(group_id: int, member_id: int, body: BalanceMemberIn,
                           _user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
     member = db.get(models.BalanceMember, member_id)
@@ -2116,14 +2128,22 @@ def update_balance_member(group_id: int, member_id: int, body: BalanceMemberIn,
         return err(3004, "均衡组不存在", status=404)
     if body.tenant_id != member.tenant_id:
         return err(3002, "成员租户不可更改，如需换账号请先移除再重新添加", status=400)
+    from ..services import cdt_balance_service
+    off_err = cdt_balance_service.validate_off_duty_action(body.off_duty_action)
+    if off_err:
+        return err(3002, off_err, status=400)
     if body.position is not None:
         member.position = body.position
     if body.enabled is not None:
         member.enabled = body.enabled
+    if body.off_duty_action is not None:
+        member.off_duty_action = body.off_duty_action
     db.commit()
     write_log(db, _user.id, "aliyun.cdt_balance_member_update",
-              f"CDT 流量均衡：均衡组 {group.name} 成员 {member.instance_name}（{member.instance_id}）配置已更新")
-    return ok({"id": member.id, "enabled": bool(member.enabled)})
+              f"CDT 流量均衡：均衡组 {group.name} 成员 {member.instance_name}（{member.instance_id}）配置已更新"
+              f"（下班后：{'保持运行' if member.off_duty_action == 'keep_running' else '停机'}）")
+    return ok({"id": member.id, "enabled": bool(member.enabled),
+               "off_duty_action": cdt_balance_service.off_duty_action_of(member)})
 
 
 @router.delete("/balance-groups/{group_id}/members/{member_id}", summary="从均衡组移除成员")
@@ -2161,6 +2181,39 @@ def evaluate_balance_group(group_id: int, body: BalanceGroupIn,
     write_log(db, _user.id, "aliyun.cdt_balance_evaluate",
               f"CDT 流量均衡：{group.name} 手动立即评估，结果：{action}")
     return ok({"group_id": group.id, "action": action})
+
+
+@router.post("/balance-groups/{group_id}/manual-switch",
+             summary="手动切换：跳过差值阈值与最短当班，立即切到指定成员或用量最少的可用成员")
+def manual_switch_balance_group(group_id: int, body: ManualSwitchIn,
+                                _user: models.User = Depends(get_current_user),
+                                db: Session = Depends(get_db)):
+    group = db.get(models.BalanceGroup, group_id)
+    if group is None:
+        return err(3004, "均衡组不存在", status=404)
+    if body.tenant_id != group.tenant_id:
+        return err(3002, "tenant_id 与均衡组不符", status=400)
+    if not group.enabled:
+        return err(3002, "均衡组已停用，请先启用再手动切换", status=400)
+    if group.exhausted:
+        return err(3002, "均衡组已耗尽（熔断），请先重置耗尽再手动切换", status=400)
+    from ..services import cdt_balance_service
+    try:
+        result = cdt_balance_service.manual_switch(db, group, body.member_id)
+    except cdt_balance_service.ManualSwitchError as exc:
+        db.rollback()
+        return err(exc.code, str(exc), status=exc.status)
+    db.commit()
+    target = result["target"]
+    write_log(db, _user.id, "aliyun.cdt_balance_manual_switch",
+              f"CDT 流量均衡：{group.name} 手动切换（跳过差值阈值与最短当班判定）——{result['note']}")
+    if result["action"] == "error":
+        return err(3002, result["note"], status=400)
+    return ok({"group_id": group.id, "action": result["action"],
+               "target_member_id": target.id,
+               "target_instance_id": target.instance_id,
+               "target_instance_name": target.instance_name,
+               "note": result["note"]})
 
 
 @router.post("/balance-groups/{group_id}/reset-exhausted", summary="重置均衡组耗尽")
