@@ -70,6 +70,66 @@ def _text(v) -> str:
     return ""
 
 
+# ---------------- ImportImage（导入镜像）----------------
+# 参数名/枚举以阿里云官方 ImportImage 文档为准（ECS 2014-05-26）：
+# https://www.alibabacloud.com/help/zh/ecs/developer-reference/api-ecs-2014-05-26-importimage
+IMAGE_IMPORT_DEFAULT_ROLE = "AliyunECSImageImportDefaultRole"
+IMAGE_IMPORT_FORMATS = ("RAW", "VHD", "QCOW2", "VMDK")
+IMAGE_IMPORT_ARCHITECTURES = ("i386", "x86_64", "arm64")
+IMAGE_IMPORT_OS_TYPES = ("linux", "windows")
+IMAGE_IMPORT_PLATFORMS = (
+    "Aliyun", "Anolis", "CentOS", "Ubuntu", "CoreOS", "SUSE", "Debian",
+    "OpenSUSE", "FreeBSD", "RedHat", "Kylin", "UOS", "Fedora",
+    "Fedora CoreOS", "CentOS Stream", "AlmaLinux", "Rocky Linux", "Gentoo",
+    "Customized Linux", "Others Linux", "Windows Server 2022",
+    "Windows Server 2019", "Windows Server 2016", "Windows Server 2012",
+    "Windows Server 2008", "Windows Server 2003", "Other Windows",
+)
+# 角色未授权的典型错误码（官方文档接口说明 + 错误码表；注意官方表里
+# NoSetRoletoECSServiceAcount 少一个 c，两种拼写都认）
+_IMAGE_IMPORT_ROLE_HINTS = (
+    "NoSetRoletoECSServiceAccount", "NoSetRoletoECSServiceAcount",
+    "InvalidOperation.CloudBoxImageImportRoleRequired",
+)
+
+
+def build_import_image_params(*, region_id: str, image_name: str, oss_bucket: str,
+                              oss_object: str, image_format: str = "QCOW2",
+                              platform: str = "Others Linux",
+                              architecture: str = "x86_64", os_type: str = "linux",
+                              disk_image_size: int | None = None,
+                              role_name: str | None = None) -> dict:
+    """组装 ImportImage 请求参数（纯函数，便于单测）。校验失败抛 ProviderError(3002)。"""
+    fmt = (image_format or "").strip().upper()
+    if fmt not in IMAGE_IMPORT_FORMATS:
+        raise ProviderError(3002, f"镜像格式须为 {'/'.join(IMAGE_IMPORT_FORMATS)} 之一，收到：{image_format!r}", 400)
+    arch = (architecture or "").strip()
+    if arch not in IMAGE_IMPORT_ARCHITECTURES:
+        raise ProviderError(3002, f"架构须为 {'/'.join(IMAGE_IMPORT_ARCHITECTURES)} 之一，收到：{architecture!r}", 400)
+    ost = (os_type or "").strip().lower()
+    if ost not in IMAGE_IMPORT_OS_TYPES:
+        raise ProviderError(3002, f"系统类型须为 linux 或 windows，收到：{os_type!r}", 400)
+    plat = (platform or "").strip()
+    if plat not in IMAGE_IMPORT_PLATFORMS:
+        raise ProviderError(3002, f"平台不在阿里云支持列表内：{platform!r}", 400)
+    if disk_image_size is not None and not (1 <= int(disk_image_size) <= 2048):
+        raise ProviderError(3002, "磁盘大小（GiB）须在 1~2048 之间", 400)
+    params: dict = {
+        "RegionId": region_id,
+        "ImageName": image_name,
+        "Platform": plat,
+        "Architecture": arch,
+        "OSType": ost,
+        "RoleName": (role_name or "").strip() or IMAGE_IMPORT_DEFAULT_ROLE,
+        "DiskDeviceMapping.1.Format": fmt,
+        "DiskDeviceMapping.1.OSSBucket": oss_bucket,
+        "DiskDeviceMapping.1.OSSObject": oss_object,
+    }
+    if disk_image_size is not None:
+        params["DiskDeviceMapping.1.DiskImageSize"] = int(disk_image_size)
+    return params
+
+
 class AliyunProvider(CloudProvider):
     provider_id = "aliyun"
     display_name = "阿里云"
@@ -118,7 +178,8 @@ class AliyunProvider(CloudProvider):
         try:
             raw = client.do_action_with_exception(req)
         except Exception as exc:
-            raise ProviderError(3104, f"阿里云 API 调用失败 [{action}]：{str(exc)[:200]}", 502)
+            # 500 字：保住阿里云错误码 + 原文案（如 ImportImage 角色未授权），别截掉关键信息
+            raise ProviderError(3104, f"阿里云 API 调用失败 [{action}]：{str(exc)[:500]}", 502)
         try:
             return json.loads(_text(raw))
         except ValueError as exc:
@@ -335,6 +396,40 @@ class AliyunProvider(CloudProvider):
         self.require(Capability.IMAGES)
         region = region_id or self.credentials.get("region_id") or ""
         self._ecs("DeleteImage", {"RegionId": region, "ImageId": image_id}, region=region)
+
+    def import_image(self, *, image_name: str, oss_bucket: str, oss_object: str,
+                     image_format: str = "QCOW2", platform: str = "Others Linux",
+                     architecture: str = "x86_64", os_type: str = "linux",
+                     disk_image_size: int | None = None, role_name: str | None = None,
+                     region_id: str | None = None) -> dict:
+        """ImportImage：把同地域 OSS 里的镜像文件导入为自定义镜像。
+
+        返回 {image_id, task_id, region_id}（官方返回 ImageId/TaskId/RegionId）。
+        阿里云错误原样透出（错误码+文案）；角色未授权时追加控制台授权引导。
+        """
+        self.require(Capability.IMAGES)
+        region = region_id or self.credentials.get("region_id") or ""
+        params = build_import_image_params(
+            region_id=region, image_name=image_name, oss_bucket=oss_bucket,
+            oss_object=oss_object, image_format=image_format, platform=platform,
+            architecture=architecture, os_type=os_type,
+            disk_image_size=disk_image_size, role_name=role_name)
+        try:
+            resp = self._ecs("ImportImage", params, region=region)
+        except ProviderError as exc:
+            if any(h in exc.message for h in _IMAGE_IMPORT_ROLE_HINTS):
+                raise ProviderError(
+                    exc.code,
+                    f"{exc.message}；首次导入需先在阿里云 RAM 控制台给 ECS 授权："
+                    f"创建角色 {IMAGE_IMPORT_DEFAULT_ROLE}（信任 ecs.aliyuncs.com）"
+                    f"并附加系统策略 AliyunECSImageImportRolePolicy，授权后再重试",
+                    exc.http_status)
+            raise
+        return {
+            "image_id": resp.get("ImageId", ""),
+            "task_id": resp.get("TaskId", ""),
+            "region_id": resp.get("RegionId", region),
+        }
 
     # ---------------- 费用（BSS） ----------------
     # 国内站 business.aliyuncs.com；国际站账号调国内站报 AuthSiteFail，需切
@@ -1177,6 +1272,63 @@ class AliyunProvider(CloudProvider):
             raise
         except Exception as exc:
             raise ProviderError(3104, f"OSS 调用失败：{str(exc)[:200]}", 502)
+
+    # ---- OSS 分片上传（大文件：不整文件读内存、失败 abort 不留残留分片）----
+    def initiate_multipart_upload(self, bucket_name: str, key: str,
+                                  region_id: str | None = None) -> str:
+        """初始化分片上传，返回 OSS upload_id。"""
+        self.require(Capability.OSS)
+        try:
+            result = self._oss_bucket(bucket_name, region_id).init_multipart_upload(key)
+            return result.upload_id
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(3104, f"OSS 分片上传初始化失败：{str(exc)[:300]}", 502)
+
+    def upload_part(self, bucket_name: str, key: str, upload_id: str, part_number: int,
+                    data: bytes, region_id: str | None = None) -> str:
+        """上传单个分片（data 仅一片大小），返回 etag。"""
+        self.require(Capability.OSS)
+        try:
+            result = self._oss_bucket(bucket_name, region_id).upload_part(
+                key, upload_id, part_number, data)
+            return (result.etag or "").strip('"')
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(3104, f"OSS 分片 {part_number} 上传失败：{str(exc)[:300]}", 502)
+
+    def complete_multipart_upload(self, bucket_name: str, key: str, upload_id: str,
+                                  parts: list[tuple[int, str]],
+                                  region_id: str | None = None) -> dict:
+        """合并分片。parts 为 [(part_number, etag), ...]，按编号排序后提交。"""
+        self.require(Capability.OSS)
+        try:
+            from oss2.models import PartInfo
+            part_infos = [PartInfo(n, etag) for n, etag in sorted(parts)]
+            result = self._oss_bucket(bucket_name, region_id).complete_multipart_upload(
+                key, upload_id, part_infos)
+            return {
+                "key": key,
+                "etag": (result.etag or "").strip('"'),
+                "request_id": result.request_id,
+            }
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(3104, f"OSS 分片合并失败：{str(exc)[:300]}", 502)
+
+    def abort_multipart_upload(self, bucket_name: str, key: str, upload_id: str,
+                               region_id: str | None = None) -> None:
+        """取消分片上传并清理已传分片（失败不留残留）。"""
+        self.require(Capability.OSS)
+        try:
+            self._oss_bucket(bucket_name, region_id).abort_multipart_upload(key, upload_id)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(3104, f"OSS 分片取消失败：{str(exc)[:300]}", 502)
 
     def _rds(self, action: str, params: dict | None = None, region: str | None = None) -> dict:
         """RDS API（product=Rds, version=2014-08-15）通用封装。"""

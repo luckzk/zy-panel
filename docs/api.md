@@ -339,6 +339,7 @@ CDT 通知事件开关：`GET /event-settings` 返回 `{类别: bool}`，`PUT /e
 | GET | /api/v1/aliyun/images | 自定义镜像列表（可选 `region_id`，不填用租户默认地域） |
 | GET | /api/v1/aliyun/images/public | 公共镜像列表（创建实例/抢占式任务用） |
 | POST | /api/v1/aliyun/images | 创建自定义镜像（从实例或快照，可选 `region_id`） |
+| POST | /api/v1/aliyun/images/import | 导入镜像（ImportImage，从同地域 OSS 镜像文件；format RAW/VHD/QCOW2/VMDK，首次导入需 RAM 授权 AliyunECSImageImportDefaultRole） |
 | DELETE | /api/v1/aliyun/images/{image_id} | 删除自定义镜像（可选 `region_id`） |
 | GET | /api/v1/aliyun/billing/summary | 费用概览（余额 + 当月账单） |
 | GET | /api/v1/aliyun/overview | 租户总览（余额 + 当月账单 + 默认地域资源数，只读） |
@@ -372,7 +373,11 @@ CDT 通知事件开关：`GET /event-settings` 返回 `{类别: bool}`，`PUT /e
 | GET | /api/v1/aliyun/oss/buckets/{bucket_name}/objects | OSS Bucket 文件列表 |
 | DELETE | /api/v1/aliyun/oss/buckets/{bucket_name}/objects | 删除 OSS 文件 |
 | GET | /api/v1/aliyun/oss/buckets/{bucket_name}/download-url | OSS 文件签名下载 URL |
-| POST | /api/v1/aliyun/oss/buckets/{bucket_name}/upload | 上传文件到 OSS Bucket |
+| POST | /api/v1/aliyun/oss/buckets/{bucket_name}/upload | 上传文件到 OSS Bucket（小文件直传，≤16 MiB） |
+| POST | /api/v1/aliyun/oss/buckets/{bucket_name}/upload/initiate | OSS 分片上传初始化（16 MiB/片，上限 156 GiB，返回会话与片数） |
+| POST | /api/v1/aliyun/oss/buckets/{bucket_name}/upload/part | OSS 分片上传单个分片（part_number 从 1 开始） |
+| POST | /api/v1/aliyun/oss/buckets/{bucket_name}/upload/complete | OSS 分片上传合并（未传齐报错） |
+| POST | /api/v1/aliyun/oss/buckets/{bucket_name}/upload/abort | OSS 分片上传取消并清理已传分片（幂等） |
 | GET | /api/v1/aliyun/rds/instances | RDS 实例列表 |
 | GET | /api/v1/aliyun/rds/instances/{db_id} | RDS 实例详情 |
 | GET | /api/v1/aliyun/rds/instances/{db_id}/databases | RDS 实例数据库列表 |
