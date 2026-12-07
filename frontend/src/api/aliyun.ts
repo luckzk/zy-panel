@@ -838,6 +838,8 @@ export interface AliBalanceMember {
   region_id: string | null;
   position: number;
   enabled: boolean;
+  /** 下班后：stop 被换下来后停机 / keep_running 被换下来后保持运行 */
+  off_duty_action: 'stop' | 'keep_running';
   /** 实时实例状态（RUNNING/STOPPED/STARTING/…），实例已释放时为 null */
   instance_status: string | null;
   public_ip: string | null;
@@ -895,6 +897,8 @@ export interface AliBalanceMemberInput {
   enabled?: boolean;
   /** 实例所在地域，不填用成员租户默认地域；加组后均衡按此地域执行 */
   region_id?: string | null;
+  /** 下班后：stop 停机（默认）/ keep_running 保持运行 */
+  off_duty_action?: 'stop' | 'keep_running';
 }
 
 export interface AliBalanceRun {
@@ -965,6 +969,29 @@ export async function evaluateAliBalanceGroup(
     tenant_id: tenantId,
   });
   return resp.data as { action: string };
+}
+
+export interface AliBalanceManualSwitchResult {
+  group_id: number;
+  /** settled 已结算 / started 已下发开机 / awaiting 等待运行 / start_failed / stop_failed */
+  action: string;
+  target_member_id: number;
+  target_instance_id: string;
+  target_instance_name: string;
+  note: string;
+}
+
+/** 手动切换：跳过差值阈值与最短当班；memberId 不传 = 切到用量最少的可用成员 */
+export async function manualAliBalanceSwitch(
+  groupId: number,
+  tenantId: number,
+  memberId?: number | null,
+): Promise<AliBalanceManualSwitchResult> {
+  const resp = await api.post(`/api/v1/aliyun/balance-groups/${groupId}/manual-switch`, {
+    tenant_id: tenantId,
+    member_id: memberId ?? null,
+  });
+  return resp.data as AliBalanceManualSwitchResult;
 }
 
 export async function resetAliBalanceExhausted(groupId: number, tenantId: number): Promise<void> {

@@ -484,6 +484,9 @@ class BalanceMember(Base):
     的池流量；电源操作也要走它自己的 provider。一台实例最多只属于一个流程
     （保活 / 一个换班组 / 一个均衡组），由 instance_in_group 与建成员时的
     校验共同保证；同一组内一账号只能有一台（两台同账号读同一个数，轮换没意义）。
+    off_duty_action 是“下班后”设置：'stop'（默认）被换下来后停机，
+    'keep_running' 被换下来后保持运行、不动它。只在切换收尾/多台在跑纠正时
+    生效；流量保护超限停机不受此设置影响（保护最高优先级，照停）。
     """
 
     __tablename__ = "balance_members"
@@ -496,6 +499,7 @@ class BalanceMember(Base):
     region_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 实例所在地域（加成员时所选地域，均衡引擎按此地域查/操作实例）
     position: Mapped[int] = mapped_column(Integer, default=0)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    off_duty_action: Mapped[str] = mapped_column(String(16), default="stop")  # stop 停机 / keep_running 保持运行
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 

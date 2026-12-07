@@ -8,7 +8,7 @@ import { listInstances } from '../api/instances';
 import type { Instance } from '../types';
 import {
   addAliBalanceMember, createAliBalanceGroup, deleteAliBalanceGroup, deleteAliBalanceMember,
-  evaluateAliBalanceGroup, listAliBalanceGroups, listAliBalanceRuns,
+  evaluateAliBalanceGroup, listAliBalanceGroups, listAliBalanceRuns, manualAliBalanceSwitch,
   resetAliBalanceExhausted, updateAliBalanceGroup, updateAliBalanceMember,
   type AliBalanceGroup, type AliBalanceMember, type AliBalanceRun,
 } from '../api/aliyun';
@@ -46,6 +46,10 @@ const RUN_PHASE_TEXT: Record<string, string> = {
 const RUN_PHASE_COLOR: Record<string, string> = {
   evaluated: 'default', switching: 'processing', settled: 'success', exhausted: 'error', skipped: 'default', error: 'error',
 };
+const OFF_DUTY_OPTIONS = [
+  { label: '停机', value: 'stop' },
+  { label: '保持运行', value: 'keep_running' },
+];
 const EVAL_ACTION_TEXT: Record<string, string> = {
   settled: '切换已结算', started: '已下发开机，等待目标运行', awaiting: '切换进行中，等待目标运行',
   start_failed: '切换目标开机失败，下一轮重试', error: '切换已放弃，下一评估点重试',
@@ -93,6 +97,12 @@ export default function AliyunBalanceGroups() {
   const [memberRegionId, setMemberRegionId] = useState<string>();
   const [memberInstances, setMemberInstances] = useState<Instance[]>([]);
   const [memberInstancesLoading, setMemberInstancesLoading] = useState(false);
+
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [manualGroup, setManualGroup] = useState<AliBalanceGroup | null>(null);
+  const [manualMemberId, setManualMemberId] = useState<number | null>(null);
+  const [manualSaving, setManualSaving] = useState(false);
+  const [manualResult, setManualResult] = useState<string | null>(null);
 
   const selected = groups.find((g) => g.id === selectedId) ?? null;
 
@@ -252,12 +262,35 @@ export default function AliyunBalanceGroups() {
     fetchRows(tenantId);
   };
 
+  const openManualSwitch = (g: AliBalanceGroup) => {
+    setManualGroup(g);
+    setManualMemberId(null);
+    setManualResult(null);
+    setManualModalOpen(true);
+  };
+
+  const doManualSwitch = async () => {
+    if (!manualGroup || tenantId === undefined) return;
+    setManualSaving(true);
+    try {
+      const res = await manualAliBalanceSwitch(manualGroup.id, tenantId, manualMemberId);
+      setManualResult(res.note);
+      fetchRows(tenantId);
+      if (selectedId === manualGroup.id) fetchRuns(manualGroup.id, tenantId);
+    } catch {
+      /* 失败已由拦截器提示，弹窗保持打开可改选目标 */
+    } finally {
+      setManualSaving(false);
+    }
+  };
+
   const openAddMember = () => {
     if (!selected || tenantId === undefined) return;
     setEditingMember(null);
     memberForm.resetFields();
     memberForm.setFieldsValue({
       tenant_id: tenantId, instance_id: null, position: selected.members.length, enabled: true,
+      off_duty_action: 'stop',
     });
     setMemberTenantId(tenantId);
     // 成员弹窗默认用页面级地域（用户刚在工具栏选的），而非成员账号存的地域
@@ -274,6 +307,7 @@ export default function AliyunBalanceGroups() {
       tenant_id: m.tenant_id,
       instance_id: m.instance_id,
       position: m.position, enabled: m.enabled,
+      off_duty_action: m.off_duty_action ?? 'stop',
     });
     setMemberTenantId(m.tenant_id);
     void loadMemberRegions(m.tenant_id).then((def) => {
@@ -307,6 +341,7 @@ export default function AliyunBalanceGroups() {
           instance_id: editingMember.instance_id,
           position: (values.position as number | null) ?? null,
           enabled: values.enabled as boolean,
+          off_duty_action: values.off_duty_action as 'stop' | 'keep_running',
         });
         message.success('成员已更新');
       } else {
@@ -316,6 +351,7 @@ export default function AliyunBalanceGroups() {
           position: (values.position as number | null) ?? null,
           enabled: values.enabled as boolean,
           region_id: memberRegionId,
+          off_duty_action: values.off_duty_action as 'stop' | 'keep_running',
         });
         message.success('成员已加入均衡组');
       }
@@ -340,6 +376,7 @@ export default function AliyunBalanceGroups() {
         tenant_id: m.tenant_id,
         instance_id: m.instance_id,
         position: m.position, enabled,
+        off_duty_action: m.off_duty_action ?? 'stop',
       });
       message.success(enabled ? '成员已启用' : '成员已停用（退出轮换）');
       fetchRows(tenantId);
@@ -404,12 +441,19 @@ export default function AliyunBalanceGroups() {
       },
     },
     {
-      title: '操作', key: 'op', width: 300, fixed: 'right',
+      title: '操作', key: 'op', width: 380, fixed: 'right',
       render: (_, g) => (
         <Space wrap>
           <Button size="small" onClick={() => setSelectedId(g.id)}>成员 / 历史</Button>
           <Button size="small" onClick={() => doEvaluate(g)} disabled={!g.enabled || g.exhausted || g.member_count < 1}>
             立即评估
+          </Button>
+          <Button
+            size="small"
+            onClick={() => openManualSwitch(g)}
+            disabled={!g.enabled || g.exhausted || g.member_count < 1 || g.phase === 'switching'}
+          >
+            手动切换
           </Button>
           {g.exhausted && <Button size="small" onClick={() => doResetExhausted(g)}>重置耗尽</Button>}
           <Button size="small" onClick={() => openEditGroup(g)}>编辑</Button>
@@ -455,10 +499,16 @@ export default function AliyunBalanceGroups() {
       ),
     },
     {
+      title: '下班后', key: 'off_duty', width: 100,
+      render: (_, m) => (m.off_duty_action === 'keep_running'
+        ? <Tag color="blue">保持运行</Tag>
+        : <Tag>停机</Tag>),
+    },
+    {
       title: '当前状态', key: 'status', width: 130,
       render: (_, m) => {
         if (m.over_limit) return <Tag color="error">超限暂缓</Tag>;
-        if (m.is_running) return <Tag color="success">在跑</Tag>;
+        if (m.is_running) return <Tag color="success">当班</Tag>;
         if (m.instance_status === null) return <Tag color="error">实例不存在</Tag>;
         return (
           <Tag color={INSTANCE_STATUS_COLOR[m.instance_status] || 'default'}>
@@ -653,6 +703,9 @@ export default function AliyunBalanceGroups() {
           <Form.Item label="顺序" name="position" tooltip="流量相同时按此顺序优先，数字小的优先">
             <InputNumber min={0} style={{ width: '100%' }} />
           </Form.Item>
+          <Form.Item label="下班后" name="off_duty_action" tooltip="被换下来之后怎么处理：停机，或保持运行不动它（流量保护超限时照样停机）">
+            <Select options={OFF_DUTY_OPTIONS} />
+          </Form.Item>
           <Form.Item label="启用成员" name="enabled" valuePropName="checked">
             <Switch />
           </Form.Item>
@@ -664,6 +717,53 @@ export default function AliyunBalanceGroups() {
             <Button type="primary" htmlType="submit" block loading={memberSaving}>
               {editingMember ? '保存修改' : '加入均衡组'}
             </Button>
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 手动切换 */}
+      <Modal
+        title={`手动切换：${manualGroup?.name ?? ''}`}
+        open={manualModalOpen}
+        onCancel={() => setManualModalOpen(false)}
+        footer={null}
+        width={560}
+        destroyOnClose
+      >
+        <div style={{ marginBottom: 16 }}>
+          将跳过差值阈值与最短当班（30 分钟）判定，立即切换。
+          先拉起目标成员、确认运行后同步 DNS，再按各成员的「下班后」设置处理其余成员
+          （停机 / 保持运行）。
+        </div>
+        <Form layout="vertical">
+          <Form.Item label="目标成员" tooltip="不指定时切到用量最少的可用成员；当班已是最少时不切换并报错">
+            <Select
+              placeholder="不指定（切到用量最少的可用成员）"
+              allowClear
+              value={manualMemberId}
+              onChange={(v) => setManualMemberId(v ?? null)}
+              disabled={manualResult !== null}
+              options={(manualGroup?.members ?? [])
+                .filter((m) => m.enabled)
+                .map((m) => ({
+                  value: m.id,
+                  label: `${m.instance_name || m.instance_id}（${fmtUsed(m)}）${m.is_running ? ' · 当班' : ''}`,
+                }))}
+            />
+          </Form.Item>
+          {manualResult !== null && (
+            <div style={{ marginBottom: 16 }}>{manualResult}</div>
+          )}
+          <Form.Item>
+            {manualResult === null ? (
+              <Button type="primary" block loading={manualSaving} onClick={doManualSwitch}>
+                确认手动切换
+              </Button>
+            ) : (
+              <Button type="primary" block onClick={() => setManualModalOpen(false)}>
+                关闭
+              </Button>
+            )}
           </Form.Item>
         </Form>
       </Modal>
