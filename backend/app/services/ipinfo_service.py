@@ -10,7 +10,8 @@ import httpx
 from sqlalchemy.orm import Session
 
 from ..db import models
-from .instance_service import OciApiError, list_instances
+from ..providers import get_provider
+from .instance_service import list_instances
 
 log = logging.getLogger(__name__)
 
@@ -119,26 +120,50 @@ def resolve_locations(db: Session, ips: list[str], force_refresh: bool = False) 
     return out
 
 
+def _tenant_ip_metas(tenant) -> list[dict]:
+    """单个租户的 [{tenant_name, instance_name, ip}]，按厂商分发。
+
+    阿里云租户不能走 OCI 的 list_instances（必然失败还拖慢整体）；
+    非 OCI 走 Provider 归一化接口（阿里云为租户默认地域）。
+    """
+    provider_id = getattr(tenant, "provider", None) or "oci"
+    metas: list[dict] = []
+    if provider_id == "oci":
+        for inst in list_instances(tenant):
+            ip = inst.get("public_ip")
+            if ip:
+                metas.append({"tenant_name": tenant.name,
+                              "instance_name": inst.get("display_name") or "", "ip": ip})
+    else:
+        for inst in get_provider(tenant).list_instances():
+            if inst.public_ip:
+                metas.append({"tenant_name": tenant.name,
+                              "instance_name": inst.name or "", "ip": inst.public_ip})
+    return metas
+
+
 def collect_instance_points(db: Session, force_refresh: bool = False) -> list[dict]:
-    """遍历所有租户的实例公网 IP，附上归属地。单租户失败只记日志跳过，不破坏整体。"""
+    """遍历所有租户的实例公网 IP，附上归属地。单租户失败只记日志跳过，不破坏整体。
+
+    各租户并行查询：串行遍历十几个租户会超过前端 30 秒超时，
+    结果被吞成空列表（页面显示“暂无公网 IP”）。
+    """
     tenants = db.query(models.Tenant).order_by(models.Tenant.id).all()
     ip_metas: list[dict] = []  # {tenant_name, instance_name, ip}
-    for tenant in tenants:
+
+    def _fetch(tenant):
         try:
-            instances = list_instances(tenant)
-        except OciApiError as exc:
+            return _tenant_ip_metas(tenant)
+        except Exception as exc:  # noqa: BLE001  单租户失败不中断整体
             log.warning("租户 %s 实例列表查询失败，跳过地图打点: %s", tenant.name, exc)
-            continue
-        except Exception as exc:  # noqa: BLE001  防御性：未知异常不中断整体
-            log.warning("租户 %s 查询异常，跳过地图打点: %s", tenant.name, exc)
-            continue
-        for inst in instances:
-            ip = inst.get("public_ip")
-            if not ip:
-                continue
-            ip_metas.append(
-                {"tenant_name": tenant.name, "instance_name": inst.get("display_name") or "", "ip": ip}
-            )
+            return []
+
+    if tenants:
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tenants), 8)) as pool:
+            for metas in pool.map(_fetch, tenants):
+                ip_metas.extend(metas)
 
     locations = resolve_locations(db, [m["ip"] for m in ip_metas], force_refresh=force_refresh)
 

@@ -11,9 +11,11 @@ frontend_changed=True，前端提示用户执行 docker compose up --build -d。
 import io
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -530,6 +532,33 @@ def _app_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(_app_pkg.__file__)))
 
 
+def _missing_dependencies(pyproject_bytes: bytes) -> list[str]:
+    """返回 pyproject 声明了、但当前环境没装上的依赖名。
+
+    历史更新曾只换代码没装依赖（如 oss2），此时 pyproject 与服务器上
+    已覆盖的那份完全相同、比不出差异，只能靠查已安装包来发现缺口，
+    否则下一次更新也不会补装，功能一直坏着。
+    """
+    try:
+        import tomllib
+        from importlib import metadata
+
+        deps = tomllib.loads(pyproject_bytes.decode("utf-8"))["project"]["dependencies"]
+    except Exception:
+        return []
+    missing = []
+    for dep in deps:
+        m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", str(dep))
+        if not m:
+            continue
+        name = m.group(1)
+        try:
+            metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            missing.append(name)
+    return missing
+
+
 def apply_update(zip_bytes: bytes, max_bytes: int = 200 * 1024 * 1024) -> dict:
     """应用更新包。返回 {applied, backend_changed, frontend_changed, backup_dir, notes}。"""
     if not zip_bytes or len(zip_bytes) > max_bytes:
@@ -559,6 +588,14 @@ def apply_update(zip_bytes: bytes, max_bytes: int = 200 * 1024 * 1024) -> dict:
         data_dir = os.path.join(app_root, "data")
         backup_dir = os.path.join(data_dir, "update_backups", ts)
         os.makedirs(backup_dir, exist_ok=True)
+
+        # 先读当前 pyproject 再覆盖：覆盖循环会把新 pyproject 拷进来，
+        # 之后再读就永远与新版相同，依赖重装永远不会触发（oss2 缺失的根因）。
+        cur_pp_path = os.path.join(app_root, "pyproject.toml")
+        old_pp = b""
+        if os.path.exists(cur_pp_path):
+            with open(cur_pp_path, "rb") as f:
+                old_pp = f.read()
 
         # 备份当前后端 app/
         cur_app = os.path.join(app_root, "app")
@@ -597,26 +634,28 @@ def apply_update(zip_bytes: bytes, max_bytes: int = 200 * 1024 * 1024) -> dict:
                 if frontend_changed:
                     break
 
-        # 依赖变化则重装（pyproject.toml 变更时）
+        # 依赖变化、或声明了却没装上时重装
         notes = []
         new_pyproject = os.path.join(backend_src, "pyproject.toml")
         if os.path.exists(new_pyproject):
             try:
                 with open(new_pyproject, "rb") as f:
                     new_pp = f.read()
-                cur_pp = os.path.join(app_root, "pyproject.toml")
-                old_pp = b""
-                if os.path.exists(cur_pp):
-                    with open(cur_pp, "rb") as f:
-                        old_pp = f.read()
-                if new_pp != old_pp:
-                    shutil.copy2(new_pyproject, cur_pp)
-                    log.info("依赖描述变更，开始重装依赖…")
-                    subprocess.run(
-                        ["pip", "install", "--no-cache-dir", "."],
+                missing = _missing_dependencies(new_pp)
+                if new_pp != old_pp or missing:
+                    shutil.copy2(new_pyproject, cur_pp_path)
+                    log.info("重装依赖（pyproject 变更=%s，缺失=%s）…",
+                             new_pp != old_pp, ",".join(missing) or "无")
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "."],
                         cwd=app_root, timeout=600, check=False,
                     )
-                    notes.append("依赖已重装")
+                    if proc.returncode == 0:
+                        notes.append(
+                            "依赖已重装" + (f"（补装 {', '.join(missing)}）" if missing else ""))
+                    else:
+                        notes.append(
+                            f"依赖重装失败（pip 退出码 {proc.returncode}，可手动 pip install .）")
             except Exception as exc:
                 notes.append(f"依赖重装失败（可手动 pip install .）：{exc}")
 
