@@ -5,6 +5,8 @@
 - 抢机任务：snatch_tasks 表按状态计数
 - 换 IP：ip_tasks 表今日创建的任务按状态计数
 - 巡检告警：inspect_all() 本次运行发现的 issues
+- CDT 段：只读 DB（cdt_traffic_samples 最新样本 / keepalives / shift_* /
+  balance_* / cdt_protection），不打实时云 API；无 CDT 数据时整段省略
 数据不足的章节直接省略，不编造。
 """
 import logging
@@ -83,6 +85,120 @@ def _status_counts(db: Session, model, date_col=None) -> dict[str, int]:
     return dict(q.group_by(model.status).all())
 
 
+POOL_LABELS = {"china": "中国内地", "international": "非中国内地（含香港）"}
+
+
+def _latest_sample(db: Session, tenant_id: int, pool: str):
+    return (
+        db.query(models.CdtTrafficSample)
+        .filter(models.CdtTrafficSample.tenant_id == tenant_id,
+                models.CdtTrafficSample.pool == pool)
+        .order_by(models.CdtTrafficSample.sampled_at.desc(), models.CdtTrafficSample.id.desc())
+        .first()
+    )
+
+
+def _cdt_report_lines(db: Session, tenants: list) -> list[str]:
+    """CDT 段（只读 DB）。无 CDT 数据（无流量样本且无保活/换班/均衡/保护配置）
+    时返回空列表，整段省略、不留空标题。"""
+    keepalives = db.query(models.Keepalive).all()
+    shift_groups = db.query(models.ShiftGroup).order_by(models.ShiftGroup.id).all()
+    balance_groups = db.query(models.BalanceGroup).order_by(models.BalanceGroup.id).all()
+    protections = db.query(models.CdtProtection).all()
+    aliyun_tenants = [t for t in tenants if t.provider == "aliyun"]
+    # 每阿里云租户两池最新样本
+    samples: dict[tuple[int, str], object] = {}
+    for tenant in aliyun_tenants:
+        for pool in POOL_LABELS:
+            sample = _latest_sample(db, tenant.id, pool)
+            if sample is not None:
+                samples[(tenant.id, pool)] = sample
+    if not samples and not keepalives and not shift_groups and not balance_groups and not protections:
+        return []
+
+    tenant_names = {t.id: t.name for t in tenants}
+    lines = ["📶 CDT 流量与调度"]
+    for tenant in aliyun_tenants:
+        parts = []
+        for pool, label in POOL_LABELS.items():
+            sample = samples.get((tenant.id, pool))
+            if sample is None:
+                parts.append(f"{label}暂无采样")
+            elif sample.used_gb is None:
+                parts.append(f"{label}读数不可用（配额 {sample.quota_gb:.0f} GB）")
+            else:
+                parts.append(f"{label} {sample.used_gb:.2f}/{sample.quota_gb:.0f} GB")
+        if parts:
+            lines.append(f"▪ {tenant.name}：" + " · ".join(parts))
+
+    enabled_keep = [k for k in keepalives if k.enabled]
+    paused = sum(1 for k in keepalives if k.window_paused)
+    lines.append(f"▪ 保活：共 {len(keepalives)} 台（启用 {len(enabled_keep)} 台，窗口暂停 {paused} 台）")
+
+    if shift_groups:
+        from . import cdt_shift_service
+
+        for group in shift_groups:
+            head = f"▪ 换班组「{group.name}」（{tenant_names.get(group.tenant_id, '未知租户')}）"
+            if not group.enabled:
+                lines.append(f"{head}：已停用")
+            elif group.breaker:
+                reason = f"（{group.breaker_reason}）" if group.breaker_reason else ""
+                lines.append(f"{head}：熔断中{reason}")
+            else:
+                members = cdt_shift_service.active_members(db, group.id)
+                picked = cdt_shift_service.actual_duty(db, group, members, datetime.now(TZ)) if members else None
+                if picked is None:
+                    lines.append(f"{head}：无启用成员，当班未知")
+                else:
+                    duty = picked[0]
+                    lines.append(f"{head}：当班 {duty.instance_name or duty.instance_id}")
+
+    if balance_groups:
+        from ..providers.aliyun import cdt_pool_of
+
+        for group in balance_groups:
+            head = f"▪ 均衡组「{group.name}」（{tenant_names.get(group.tenant_id, '未知租户')}）"
+            if not group.enabled:
+                lines.append(f"{head}：已停用")
+                continue
+            members = (
+                db.query(models.BalanceMember)
+                .filter(models.BalanceMember.group_id == group.id)
+                .all()
+            )
+            running = next((m for m in members if m.instance_id == group.running_instance_id), None) \
+                if group.running_instance_id else None
+            if running is None:
+                duty_text = "暂无在跑成员记录"
+            else:
+                duty_text = f"当班 {running.instance_name or running.instance_id}"
+                member_tenant = next((t for t in tenants if t.id == running.tenant_id), None)
+                pool = cdt_pool_of(running.region_id or (member_tenant.region if member_tenant else None))
+                sample = samples.get((running.tenant_id, pool)) or _latest_sample(db, running.tenant_id, pool)
+                if sample is not None and sample.used_gb is not None:
+                    duty_text += f"（{POOL_LABELS.get(pool, pool)}已用 {sample.used_gb:.2f}/{sample.quota_gb:.0f} GB）"
+                else:
+                    duty_text += "（用量读数不可用）"
+            if group.exhausted:
+                reason = f"（{group.exhausted_reason}）" if group.exhausted_reason else ""
+                duty_text += f"，已耗尽{reason}"
+            lines.append(f"{head}：{duty_text}")
+
+    over = [r for r in protections if r.over_limit]
+    if over:
+        lines.append("▪ 超限标记：")
+        for row in over:
+            used = f"，上次判定已用 {row.last_used_gb:.2f} GB" if row.last_used_gb is not None else ""
+            lines.append(
+                f"  ⚠️ {tenant_names.get(row.tenant_id, '未知租户')}/"
+                f"{row.instance_name or row.instance_id}{used}")
+    else:
+        lines.append("▪ 超限标记：无")
+    lines.append("")
+    return lines
+
+
 def build_daily_report(db: Session) -> str:
     """生成日报正文。章节无数据时省略。"""
     now = datetime.now(TZ)
@@ -149,7 +265,13 @@ def build_daily_report(db: Session) -> str:
         lines.append(" · ".join(parts) if parts else "今日暂无换 IP 任务")
         lines.append("")
 
-    # 4. 巡检告警
+    # 4. CDT 段（只读 DB；无 CDT 数据时整段省略）
+    try:
+        lines += _cdt_report_lines(db, tenants)
+    except Exception:
+        log.exception("日报 CDT 段生成失败，本次省略")
+
+    # 5. 巡检告警
     issues = inspection.get("issues", []) or []
     if issues:
         lines.append("🩺 巡检告警")

@@ -64,6 +64,29 @@ def _check_required(cfg: dict, channel_type: str) -> str | None:
     return None
 
 
+@router.get("/event-settings", summary="CDT 通知事件开关")
+def get_event_settings(db: Session = Depends(get_db), _user: models.User = Depends(get_current_user)):
+    """返回 {类别: 是否发送}；无记录的类别默认开。非 CDT 通知不受开关控制。"""
+    return ok(ns.get_event_settings(db))
+
+
+@router.put("/event-settings", summary="更新 CDT 通知事件开关（部分更新）")
+def update_event_settings(
+    body: dict[str, bool],
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """请求体为 {类别: bool}，只传要改的类别，保存即生效。未知类别返回 6004。"""
+    try:
+        settings = ns.set_event_settings(db, body)
+    except ValueError as exc:
+        db.rollback()
+        return err(6004, str(exc), status=400)
+    changed = "、".join(f"{k}={'开' if v else '关'}" for k, v in body.items()) or "无变更"
+    write_log(db, user.id, "notification.event_settings", f"更新 CDT 通知事件开关：{changed}")
+    return ok(settings)
+
+
 @router.get("", summary="通知渠道列表")
 def list_configs(db: Session = Depends(get_db), _user: models.User = Depends(get_current_user)):
     rows = db.query(models.NotificationConfig).order_by(models.NotificationConfig.id).all()

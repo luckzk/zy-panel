@@ -166,7 +166,7 @@ def _notify_recovered(tenant: models.Tenant, instance_name: str, instance_id: st
         "处理：保活已将其重新拉起，现已恢复运行"
     )
     try:
-        send_to_all(title, body)
+        send_to_all(title, body, event="recovery")
     except Exception:  # noqa: BLE001 通知失败不影响保活流程
         log.warning("CDT 保活恢复通知发送异常 tenant_id=%s", tenant.id, exc_info=True)
 

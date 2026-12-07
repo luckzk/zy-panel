@@ -141,7 +141,7 @@ def _notify_limit_stop(tenant: models.Tenant, instance_name: str, instance_id: s
         "流量回落到阈值以下后标记自动清除，届时可手动开机（不会自动开机）"
     )
     try:
-        send_to_all(title, body)
+        send_to_all(title, body, event="limit_stop")
     except Exception:  # noqa: BLE001 通知失败不影响保护流程
         log.warning("CDT 超限停机通知发送异常 tenant_id=%s", tenant.id, exc_info=True)
 

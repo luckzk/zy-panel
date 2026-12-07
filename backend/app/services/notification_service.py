@@ -30,6 +30,77 @@ TELEGRAM_TIMEOUT_SEC = 15
 SMTP_TIMEOUT_SEC = 20
 WEBHOOK_TIMEOUT_SEC = 10
 
+# CDT 通知事件类别：只有这些类别受 notify_on_<类别> 开关控制。
+# 非 CDT 通知继续用默认 "notification"（或 "test"），不在表内，永不拦截。
+NOTIFY_EVENT_CATEGORIES = (
+    "shift",          # 换班完成 / 手动换班
+    "failover",       # 故障转移
+    "balance",        # 均衡切换完成 / 手动均衡
+    "balance_error",  # 均衡异常 / 耗尽
+    "recovery",       # 抢占恢复 / 保活拉起恢复
+    "breaker",        # 全局熔断（换班熔断）
+    "limit_stop",     # 超限停机
+    "keepalive",      # 保活相关
+    "error",          # 其他 CDT 异常
+)
+
+_OFF_VALUES = {"0", "false", "off", "no"}
+
+
+def _setting_key(category: str) -> str:
+    return f"notify_on_{category}"
+
+
+def get_event_settings(db=None) -> dict[str, bool]:
+    """读全部类别开关；无记录 = 开（默认全开）。db 为 None 时自建 session。"""
+    own = db is None
+    if own:
+        db = SessionLocal()
+    try:
+        rows = {
+            r.key: r.value
+            for r in db.query(models.SystemSetting)
+            .filter(models.SystemSetting.key.in_([_setting_key(c) for c in NOTIFY_EVENT_CATEGORIES]))
+            .all()
+        }
+        return {
+            c: str(rows.get(_setting_key(c), "1")).strip().lower() not in _OFF_VALUES
+            for c in NOTIFY_EVENT_CATEGORIES
+        }
+    finally:
+        if own:
+            db.close()
+
+
+def set_event_settings(db, updates: dict[str, bool]) -> dict[str, bool]:
+    """部分更新类别开关并提交，返回更新后的全量开关。未知类别抛 ValueError。"""
+    unknown = [k for k in updates if k not in NOTIFY_EVENT_CATEGORIES]
+    if unknown:
+        raise ValueError(f"未知通知事件类别：{'、'.join(sorted(unknown))}")
+    for category, enabled in updates.items():
+        key = _setting_key(category)
+        row = db.get(models.SystemSetting, key)
+        value = "1" if enabled else "0"
+        if row is None:
+            db.add(models.SystemSetting(key=key, value=value, is_secret=False))
+        else:
+            row.value = value
+    db.commit()
+    return get_event_settings(db)
+
+
+def is_event_enabled(event: str) -> bool:
+    """该事件是否允许发送：非 CDT 类别（含 notification / test）永不拦截。"""
+    if event not in NOTIFY_EVENT_CATEGORIES:
+        return True
+    try:
+        return get_event_settings()[event]
+    except Exception:
+        # 读开关失败时宁可发，不因设置读取异常吞掉告警
+        log.exception("读取通知事件开关失败 event=%s，按开启处理", event)
+        return True
+
+
 # 需要脱敏的敏感字段
 SENSITIVE_FIELDS = {"bot_token", "smtp_pass", "webhook_secret"}
 
@@ -235,11 +306,16 @@ def send_to_all(title: str, body: str, event: str = "notification") -> dict:
 
     event：事件标识，Webhook 请求体原样带出（Telegram/邮件不用）。
     未传时为 "notification"；测试发送用 "test"。
+    CDT 类别（NOTIFY_EVENT_CATEGORIES）先查 notify_on_<类别> 开关，
+    关了的整类不发（所有渠道一致），返回 skipped=True；其余事件永不拦截。
 
     返回示例：
     {"sent": 2, "failed": 0,
      "results": [{"id":1,"name":"运维群","type":"telegram","ok":True,"msg":"发送成功"}, ...]}
     """
+    if not is_event_enabled(event):
+        log.info("通知事件 %s 已被开关关闭，跳过发送：%s", event, title)
+        return {"sent": 0, "failed": 0, "results": [], "skipped": True, "event": event}
     results = [send_to_one(obj, cfg, title, body, event) for obj, cfg in _load_enabled()]
     ok_count = sum(1 for r in results if r["ok"])
     return {"sent": ok_count, "failed": len(results) - ok_count, "results": results}
