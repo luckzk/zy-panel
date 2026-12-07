@@ -46,7 +46,9 @@ api.interceptors.response.use(
   (resp: AxiosResponse) => {
     const payload = resp.data as ApiResponse<unknown>;
     if (payload && typeof payload.code === 'number' && payload.code !== 0) {
-      message.error(payload.msg || '请求失败');
+      if (!(resp.config as { suppressErrorMessage?: boolean }).suppressErrorMessage) {
+        message.error(payload.msg || '请求失败');
+      }
       return Promise.reject(new Error(payload.msg || '请求失败'));
     }
     // 解包：调用方拿到的 resp.data 直接就是业务数据
@@ -62,7 +64,9 @@ api.interceptors.response.use(
       window.location.href = '/login';
     } else if (error.response) {
       const data = error.response.data as { msg?: string } | undefined;
-      message.error(data?.msg || `请求失败（${error.response.status}）`);
+      if (!(error.config as { suppressErrorMessage?: boolean } | undefined)?.suppressErrorMessage) {
+        message.error(data?.msg || `请求失败（${error.response.status}）`);
+      }
     }
     // 无 response 表示网络错误，交给调用方处理（登录页会兜底演示模式）
     return Promise.reject(error);

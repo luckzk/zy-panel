@@ -1,13 +1,27 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, message,
+  Alert, AutoComplete, Button, Card, Form, Input, InputNumber, Modal, Popconfirm,
+  Select, Space, Table, Tag, message,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { listTenants, listTenantRegions, type TenantOption } from '../api/tenants';
-import { createAliImage, deleteAliImage, listAliImages, type AliImage } from '../api/aliyun';
+import {
+  createAliImage, deleteAliImage, importAliImage, listAliImages,
+  listAliOssBuckets, listAliOssObjects,
+  type AliImage, type AliOssBucket,
+} from '../api/aliyun';
 import { getProviderMeta } from '../providers/registry';
 
 const meta = getProviderMeta('aliyun');
+
+/** ImportImage 平台枚举（与后端/阿里云官方文档一致） */
+const PLATFORMS = [
+  'Aliyun', 'Anolis', 'CentOS', 'Ubuntu', 'CoreOS', 'SUSE', 'Debian', 'OpenSUSE',
+  'FreeBSD', 'RedHat', 'Kylin', 'UOS', 'Fedora', 'Fedora CoreOS', 'CentOS Stream',
+  'AlmaLinux', 'Rocky Linux', 'Gentoo', 'Customized Linux', 'Others Linux',
+  'Windows Server 2022', 'Windows Server 2019', 'Windows Server 2016',
+  'Windows Server 2012', 'Windows Server 2008', 'Windows Server 2003', 'Other Windows',
+];
 
 /** 阿里云镜像管理：自定义镜像列表 / 创建 / 删除 */
 export default function AliyunImages() {
@@ -19,6 +33,11 @@ export default function AliyunImages() {
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [form] = Form.useForm();
+  const [importOpen, setImportOpen] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importForm] = Form.useForm();
+  const [buckets, setBuckets] = useState<AliOssBucket[]>([]);
+  const [objectKeys, setObjectKeys] = useState<string[]>([]);
 
   useEffect(() => {
     listTenants().then((ts) => {
@@ -78,6 +97,60 @@ export default function AliyunImages() {
     fetchImages(tenantId, regionId);
   };
 
+  /** 打开导入弹窗：拉 Bucket 列表（按当前地域过滤，location 为空的保留） */
+  const openImport = async () => {
+    if (tenantId === undefined) return;
+    importForm.resetFields();
+    importForm.setFieldsValue({
+      format: 'QCOW2', platform: 'Others Linux', architecture: 'x86_64', os_type: 'linux',
+    });
+    setObjectKeys([]);
+    setImportOpen(true);
+    try {
+      const bs = await listAliOssBuckets(tenantId);
+      setBuckets(regionId ? bs.filter((b) => !b.location || b.location === regionId) : bs);
+    } catch {
+      setBuckets([]);
+      message.error('Bucket 查询失败');
+    }
+  };
+
+  /** 选 Bucket 后拉对象列表供选 key（也可手动填） */
+  const onImportBucketChange = async (bucket: string) => {
+    if (tenantId === undefined) return;
+    try {
+      const objs = await listAliOssObjects(tenantId, bucket);
+      setObjectKeys(objs.filter((o) => o.type !== 'dir').map((o) => o.key));
+    } catch {
+      setObjectKeys([]);
+    }
+  };
+
+  const onImportFinish = async (values: Record<string, string | number | undefined>) => {
+    if (tenantId === undefined) return;
+    setImporting(true);
+    try {
+      const r = await importAliImage(tenantId, {
+        region_id: regionId,
+        image_name: String(values.image_name),
+        oss_bucket: String(values.oss_bucket),
+        oss_object: String(values.oss_object),
+        format: String(values.format),
+        platform: String(values.platform),
+        architecture: String(values.architecture),
+        os_type: String(values.os_type),
+        disk_image_size: values.disk_image_size ? Number(values.disk_image_size) : undefined,
+      });
+      message.success(`导入已提交（镜像 ${r.image_id}），状态变为可用后即可使用`);
+      setImportOpen(false);
+      fetchImages(tenantId, regionId);
+    } catch {
+      // 后端错误文案（含角色未授权引导）已由拦截器提示，这里不重复弹
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const columns: ColumnsType<AliImage> = [
     { title: '镜像名称', dataIndex: 'name', key: 'name', width: 220, ellipsis: true },
     { title: '镜像 ID', dataIndex: 'id', key: 'id', width: 200, ellipsis: true },
@@ -108,7 +181,12 @@ export default function AliyunImages() {
             <Tag color={meta.color}>{meta.short}</Tag>
           </Space>
         }
-        extra={<Button type="primary" disabled={tenantId === undefined} onClick={() => { form.resetFields(); setModalOpen(true); }}>创建镜像</Button>}
+        extra={(
+          <Space>
+            <Button disabled={tenantId === undefined} onClick={openImport}>导入镜像</Button>
+            <Button type="primary" disabled={tenantId === undefined} onClick={() => { form.resetFields(); setModalOpen(true); }}>创建镜像</Button>
+          </Space>
+        )}
       >
         <Space style={{ marginBottom: 16 }}>
           <Select
@@ -156,6 +234,58 @@ export default function AliyunImages() {
           </Form.Item>
           <Form.Item>
             <Button type="primary" htmlType="submit" block>创建</Button>
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title="导入镜像（从 OSS 镜像文件）"
+        open={importOpen}
+        onCancel={() => setImportOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Alert
+          type="info" showIcon style={{ marginBottom: 16 }}
+          message="镜像文件须先上传到与导入地域相同的 OSS Bucket（可在 OSS 页分片上传大文件）。首次导入需先在阿里云 RAM 控制台给 ECS 授权：创建角色 AliyunECSImageImportDefaultRole 并附加系统策略 AliyunECSImageImportRolePolicy，否则会报角色未授权错误。"
+        />
+        <Form form={importForm} layout="vertical" onFinish={onImportFinish}>
+          <Form.Item label="镜像名称" name="image_name" rules={[{ required: true, message: '请输入镜像名称' }]}>
+            <Input placeholder="如：my-server-20261207" />
+          </Form.Item>
+          <Form.Item label="OSS Bucket（当前地域）" name="oss_bucket" rules={[{ required: true, message: '请选择 Bucket' }]}>
+            <Select
+              placeholder="选择 Bucket" showSearch optionFilterProp="label"
+              onChange={onImportBucketChange}
+              options={buckets.map((b) => ({ value: b.name, label: `${b.name}（${b.location || '未知地域'}）` }))}
+            />
+          </Form.Item>
+          <Form.Item label="镜像文件（对象 key）" name="oss_object" rules={[{ required: true, message: '请选择或填写对象 key' }]}>
+            <AutoComplete
+              placeholder="如：images/server.qcow2"
+              options={objectKeys.map((k) => ({ value: k }))}
+              filterOption={(input, option) => (option?.value ?? '').includes(input)}
+            />
+          </Form.Item>
+          <Space style={{ display: 'flex' }} align="start">
+            <Form.Item label="格式" name="format" rules={[{ required: true }]}>
+              <Select style={{ width: 130 }} options={['RAW', 'VHD', 'QCOW2', 'VMDK'].map((v) => ({ value: v, label: v }))} />
+            </Form.Item>
+            <Form.Item label="架构" name="architecture" rules={[{ required: true }]}>
+              <Select style={{ width: 130 }} options={['x86_64', 'arm64', 'i386'].map((v) => ({ value: v, label: v }))} />
+            </Form.Item>
+            <Form.Item label="系统类型" name="os_type" rules={[{ required: true }]}>
+              <Select style={{ width: 130 }} options={[{ value: 'linux', label: 'Linux' }, { value: 'windows', label: 'Windows' }]} />
+            </Form.Item>
+          </Space>
+          <Form.Item label="平台" name="platform" rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={PLATFORMS.map((v) => ({ value: v, label: v }))} />
+          </Form.Item>
+          <Form.Item label="磁盘大小（GiB，可选）" name="disk_image_size" tooltip="导入后镜像的系统盘空间，须不小于镜像文件大小；不填由阿里云按镜像文件定">
+            <InputNumber min={1} max={2048} style={{ width: '100%' }} placeholder="如：80" />
+          </Form.Item>
+          <Form.Item>
+            <Button type="primary" htmlType="submit" block loading={importing}>开始导入</Button>
           </Form.Item>
         </Form>
       </Modal>

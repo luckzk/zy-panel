@@ -140,6 +140,17 @@ export async function deleteAliImage(tenantId: number, imageId: string, regionId
   await api.delete(`/api/v1/aliyun/images/${encodeURIComponent(imageId)}`, { params: { tenant_id: tenantId, region_id: regionId || undefined } });
 }
 
+/** 导入镜像（ImportImage）：镜像文件须先在同地域 OSS；首次导入需在 RAM 控制台
+ *  给 ECS 授权 AliyunECSImageImportDefaultRole。 */
+export async function importAliImage(tenantId: number, body: {
+  region_id?: string; image_name: string; oss_bucket: string; oss_object: string;
+  format: string; platform: string; architecture: string; os_type: string;
+  disk_image_size?: number; role_name?: string;
+}): Promise<{ image_id: string; task_id: string; region_id: string }> {
+  const resp = await api.post('/api/v1/aliyun/images/import', { tenant_id: tenantId, ...body });
+  return resp.data as { image_id: string; task_id: string; region_id: string };
+}
+
 /** 费用 */
 export interface AliBilling {
   balance: { available_amount: string; credit_amount: string; currency: string };
@@ -455,13 +466,88 @@ export async function getAliOssDownloadUrl(tenantId: number, bucketName: string,
   return (resp.data as { url: string }).url;
 }
 
-export async function uploadAliOssObject(tenantId: number, bucketName: string, file: File, prefix = ''): Promise<void> {
+/** 上传进度回调：已传字节 / 总字节 / 平均速度（字节/秒） */
+export type OssUploadProgress = (loaded: number, total: number, speedBps: number) => void;
+
+/** 分片大小与后端一致（16 MiB/片）；不超过一片走直传，超过走分片 */
+export const OSS_PART_SIZE = 16 * 1024 * 1024;
+
+export async function uploadAliOssObject(
+  tenantId: number, bucketName: string, file: File, prefix = '',
+  regionId?: string, onProgress?: OssUploadProgress,
+): Promise<void> {
   const form = new FormData();
   form.append('file', file);
+  const started = Date.now();
   await api.post(`/api/v1/aliyun/oss/buckets/${encodeURIComponent(bucketName)}/upload`, form, {
-    params: { tenant_id: tenantId, prefix },
+    params: { tenant_id: tenantId, prefix, region_id: regionId || undefined },
     headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 0, // 上传不走默认 30 秒超时
+    onUploadProgress: (e) => {
+      const loaded = Math.min(e.loaded, file.size);
+      const secs = Math.max((Date.now() - started) / 1000, 0.001);
+      onProgress?.(loaded, file.size, loaded / secs);
+    },
   });
+  onProgress?.(file.size, file.size, file.size / Math.max((Date.now() - started) / 1000, 0.001));
+}
+
+/** 大文件分片上传：initiate → 逐片 upload/part（单片失败重试 2 次）→ complete；
+ *  任一步最终失败调 abort 清理已传分片，不留残留。 */
+export async function uploadAliOssObjectMultipart(
+  tenantId: number, bucketName: string, file: File, prefix = '',
+  regionId?: string, onProgress?: OssUploadProgress,
+): Promise<void> {
+  const base = `/api/v1/aliyun/oss/buckets/${encodeURIComponent(bucketName)}/upload`;
+  const initResp = await api.post(`${base}/initiate`, {
+    tenant_id: tenantId, filename: file.name, prefix,
+    total_size: file.size, region_id: regionId || undefined,
+  }, { timeout: 0 });
+  const { upload_session_id: sessionId, part_size: partSize, part_count: partCount } =
+    initResp.data as { upload_session_id: string; part_size: number; part_count: number };
+  const started = Date.now();
+  const report = (loaded: number) => {
+    const secs = Math.max((Date.now() - started) / 1000, 0.001);
+    onProgress?.(Math.min(loaded, file.size), file.size, Math.min(loaded, file.size) / secs);
+  };
+  try {
+    let doneBytes = 0;
+    for (let n = 1; n <= partCount; n++) {
+      const chunk = file.slice((n - 1) * partSize, Math.min(n * partSize, file.size));
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const form = new FormData();
+          form.append('file', chunk);
+          await api.post(`${base}/part`, form, {
+            params: { tenant_id: tenantId, upload_session_id: sessionId, part_number: n },
+            headers: { 'Content-Type': 'multipart/form-data' },
+            timeout: 0,
+            // 重试期间不刷错误提示，最终失败由页面统一提示
+            ...({ suppressErrorMessage: true } as Record<string, unknown>),
+            onUploadProgress: (e) => report(doneBytes + Math.min(e.loaded, chunk.size)),
+          });
+          lastErr = undefined;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (lastErr) throw lastErr;
+      doneBytes += chunk.size;
+      report(doneBytes);
+    }
+    await api.post(`${base}/complete`,
+      { tenant_id: tenantId, upload_session_id: sessionId }, { timeout: 0 });
+    report(file.size);
+  } catch (err) {
+    // 失败清理：abort 已传分片（best-effort），再把原错误抛给页面
+    await api.post(`${base}/abort`,
+      { tenant_id: tenantId, upload_session_id: sessionId },
+      { timeout: 0, ...({ suppressErrorMessage: true } as Record<string, unknown>) })
+      .catch(() => undefined);
+    throw err;
+  }
 }
 
 /* ---------------- RDS 数据库 ---------------- */

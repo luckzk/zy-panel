@@ -10,6 +10,7 @@ import {
   List,
   Modal,
   Popconfirm,
+  Progress,
   Row,
   Select,
   Space,
@@ -29,6 +30,8 @@ import {
   listAliOssBuckets,
   listAliOssObjects,
   uploadAliOssObject,
+  uploadAliOssObjectMultipart,
+  OSS_PART_SIZE,
   type AliOssBucket,
   type AliOssObject,
 } from '../api/aliyun';
@@ -62,6 +65,7 @@ export default function AliyunOss() {
   const [bucketsLoading, setBucketsLoading] = useState(false);
   const [objectsLoading, setObjectsLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ name: string; percent: number; speed: string } | null>(null);
   const [tenantsLoaded, setTenantsLoaded] = useState(false);
   const [bucketOpen, setBucketOpen] = useState(false);
   const [bucketRegion, setBucketRegion] = useState<string>();
@@ -194,14 +198,28 @@ export default function AliyunOss() {
     e.target.value = ''; // 允许重复选同一文件
     if (!file || tenantId === undefined || !bucketName) return;
     setUploading(true);
+    setUploadProgress({ name: file.name, percent: 0, speed: '' });
+    const onProgress = (loaded: number, total: number, speedBps: number) => {
+      setUploadProgress({
+        name: file.name,
+        percent: total > 0 ? Math.floor((loaded / total) * 100) : 0,
+        speed: `${formatSize(Math.round(speedBps))}/s`,
+      });
+    };
     try {
-      await uploadAliOssObject(tenantId, bucketName, file, prefix);
+      // ≤16 MiB 直传（一键体验不变）；大文件分片上传（进度/重试/失败清理）
+      if (file.size > OSS_PART_SIZE) {
+        await uploadAliOssObjectMultipart(tenantId, bucketName, file, prefix, regionId, onProgress);
+      } else {
+        await uploadAliOssObject(tenantId, bucketName, file, prefix, regionId, onProgress);
+      }
       message.success(`已上传：${file.name}`);
       fetchObjects(tenantId, bucketName, prefix);
     } catch {
-      message.error('上传失败');
+      message.error('上传失败（已清理未完成的分片，可重试）');
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   };
 
@@ -383,6 +401,14 @@ export default function AliyunOss() {
               </Space>
             }
           >
+            {uploadProgress && (
+              <div style={{ marginBottom: 12 }}>
+                <Text type="secondary">
+                  正在上传 {uploadProgress.name}{uploadProgress.speed ? `（${uploadProgress.speed}）` : ''}
+                </Text>
+                <Progress percent={uploadProgress.percent} status="active" />
+              </div>
+            )}
             {!bucketName ? (
               <Empty description="请先选择左侧 Bucket" />
             ) : (
