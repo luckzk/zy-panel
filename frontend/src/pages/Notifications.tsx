@@ -21,6 +21,10 @@ import type { ColumnsType } from 'antd/es/table';
 import {
   createNotification,
   deleteNotification,
+  getNotifyEventSettings,
+  updateNotifyEventSettings,
+  type NotifyEventCategory,
+  type NotifyEventSettings,
   listNotifications,
   testNotification,
   updateNotification,
@@ -37,6 +41,18 @@ const TYPE_META: Record<NotificationType, { color: string; text: string }> = {
   email: { color: 'orange', text: '邮件' },
   webhook: { color: 'purple', text: 'Webhook' },
 };
+
+const EVENT_LABELS: { key: NotifyEventCategory; label: string }[] = [
+  { key: 'shift', label: '换班完成（含手动换班）' },
+  { key: 'failover', label: '故障转移' },
+  { key: 'balance', label: '均衡切换完成（含手动均衡）' },
+  { key: 'balance_error', label: '均衡异常 / 耗尽' },
+  { key: 'recovery', label: '抢占 / 保活拉起恢复' },
+  { key: 'breaker', label: '全局熔断' },
+  { key: 'limit_stop', label: '超限停机' },
+  { key: 'keepalive', label: '保活相关' },
+  { key: 'error', label: '其他 CDT 异常' },
+];
 
 interface ChannelFormValues {
   name: string;
@@ -92,6 +108,10 @@ export default function Notifications() {
   const [aiHasKey, setAiHasKey] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState('https://api.siliconflow.cn/v1');
   const [aiModel, setAiModel] = useState('Qwen/Qwen3-8B');
+  // CDT 通知事件开关（默认全开，切换即保存）
+  const [eventSettings, setEventSettings] = useState<NotifyEventSettings | null>(null);
+  const [eventSavingKey, setEventSavingKey] = useState<NotifyEventCategory | null>(null);
+  const [eventError, setEventError] = useState('');
 
   const fetchBot = useCallback(async () => {
     try {
@@ -134,10 +154,35 @@ export default function Notifications() {
     }
   }, []);
 
+  const fetchEventSettings = useCallback(async () => {
+    try {
+      setEventSettings(await getNotifyEventSettings());
+    } catch {
+      setEventSettings(null);
+    }
+  }, []);
+
+  const toggleEvent = async (key: NotifyEventCategory, checked: boolean) => {
+    if (!eventSettings) return;
+    const prev = eventSettings;
+    setEventSettings({ ...prev, [key]: checked });
+    setEventSavingKey(key);
+    setEventError('');
+    try {
+      setEventSettings(await updateNotifyEventSettings({ [key]: checked }));
+    } catch {
+      setEventSettings(prev);
+      setEventError('保存失败，开关已恢复为原状态，请重试。');
+    } finally {
+      setEventSavingKey(null);
+    }
+  };
+
   useEffect(() => {
     fetchAll();
     fetchBot();
-  }, [fetchAll, fetchBot]);
+    fetchEventSettings();
+  }, [fetchAll, fetchBot, fetchEventSettings]);
 
   const openCreate = () => {
     setEditing(null);
@@ -375,6 +420,31 @@ export default function Notifications() {
               ]}
             />
           </Space>
+        </Space>
+      </Card>
+      <Card title="CDT 通知开关" style={{ marginBottom: 16 }}>
+        <Space direction="vertical" style={{ width: '100%' }} size="middle">
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            按事件类型控制 CDT 通知是否发送，切换即保存、立即生效；关闭后该类通知不再发送到任何渠道（Telegram / 邮件 / Webhook 一致）。
+            抢机、巡检、每日报告与测试通知不受影响，照常发送。
+          </Text>
+          {eventError && <Alert type="error" showIcon message={eventError} />}
+          {eventSettings ? (
+            <Space wrap size={[32, 12]}>
+              {EVENT_LABELS.map(({ key, label }) => (
+                <Space key={key}>
+                  <Text>{label}</Text>
+                  <Switch
+                    checked={eventSettings[key]}
+                    loading={eventSavingKey === key}
+                    onChange={(checked) => toggleEvent(key, checked)}
+                  />
+                </Space>
+              ))}
+            </Space>
+          ) : (
+            <Text type="secondary">开关加载中…</Text>
+          )}
         </Space>
       </Card>
       <Card

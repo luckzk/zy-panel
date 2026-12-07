@@ -258,11 +258,15 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | /api/v1/notifications/event-settings | CDT 通知事件开关 |
+| PUT | /api/v1/notifications/event-settings | 更新 CDT 通知事件开关（部分更新） |
 | GET | /api/v1/notifications | 通知渠道列表 |
 | POST | /api/v1/notifications | 创建通知渠道 |
 | PUT | /api/v1/notifications/{config_id} | 更新通知渠道（支持部分字段） |
 | DELETE | /api/v1/notifications/{config_id} | 删除通知渠道 |
 | POST | /api/v1/notifications/{config_id}/test | 发送测试消息 |
+
+CDT 通知事件开关：`GET /event-settings` 返回 `{类别: bool}`，`PUT /event-settings` 请求体为 `{类别: bool}`（只传要改的类别，保存即生效，未知类别返回 6004）。类别共 9 个：`shift`（换班完成/手动换班）、`failover`（故障转移）、`balance`（均衡切换完成/手动均衡）、`balance_error`（均衡异常/耗尽）、`recovery`（抢占恢复/保活拉起恢复）、`breaker`（全局熔断）、`limit_stop`（超限停机）、`keepalive`（保活相关）、`error`（其他 CDT 异常）；存 `system_settings` 的 `notify_on_<类别>` 键，无记录默认开。关闭的类别整类不发（Telegram/邮件/Webhook 一致）；非 CDT 通知（抢机、巡检、每日报告、测试）不在开关内，照常发送。Webhook 请求体的 `event` 字段即上述类别名（非 CDT 为 `notification`，测试为 `test`）。
 
 渠道类型：`telegram`（必填 bot_token、chat_id）、`email`（必填 smtp_host、to_addrs）、`webhook`（必填 webhook_url，须以 http(s) 开头；可选 webhook_secret 签名密钥）。Webhook 收到所有通知事件：POST JSON `{"event","title","message","source":"zy-panel","time"}`，`time` 为 ISO 8601 UTC；配了密钥时请求带 `X-ZyPanel-Signature` 头（HMAC-SHA256(密钥, 原始请求体) 的十六进制）；2xx 视为送达，失败只记日志、不重试。webhook_secret 经 Fernet 加密存储；列表输出时敏感字段脱敏（bot_token、smtp_pass、webhook_secret 只显示前 4 位）。
 
@@ -292,6 +296,8 @@
 | GET | /api/v1/system/daily-report | 每日报告配置 |
 | POST | /api/v1/system/daily-report | 更新每日报告配置（仅管理员） |
 | POST | /api/v1/system/daily-report/send | 立即发送一次每日报告（仅管理员，测试用） |
+
+日报正文含 CDT 段（只读 DB：每阿里云租户两池用量/配额、保活台数与窗口暂停数、换班组/均衡组当班与用量、超限标记清单；不打实时云 API），无 CDT 数据时整段省略。
 
 ## 系统（/api/v1/system）
 
@@ -393,10 +399,11 @@
 | POST | /api/v1/aliyun/balance-groups | 新建 CDT 流量均衡组 |
 | PUT | /api/v1/aliyun/balance-groups/{group_id} | 更新 CDT 流量均衡组（名称/评估周期/差值阈值/启用开关） |
 | DELETE | /api/v1/aliyun/balance-groups/{group_id} | 删除 CDT 流量均衡组（成员与评估记录一并删除） |
-| POST | /api/v1/aliyun/balance-groups/{group_id}/members | 向均衡组添加成员（可选 `region_id`，在该地域校验实例并存入行） |
-| PUT | /api/v1/aliyun/balance-groups/{group_id}/members/{member_id} | 更新均衡组成员（顺序/启用开关） |
+| POST | /api/v1/aliyun/balance-groups/{group_id}/members | 向均衡组添加成员（可选 `region_id` 在该地域校验实例并存入行；可选 `off_duty_action` 下班后动作 `stop` 停机（默认）/ `keep_running` 保持运行，非法值返回 3002） |
+| PUT | /api/v1/aliyun/balance-groups/{group_id}/members/{member_id} | 更新均衡组成员（顺序/启用开关/下班后 `off_duty_action`） |
 | DELETE | /api/v1/aliyun/balance-groups/{group_id}/members/{member_id} | 从均衡组移除成员 |
 | POST | /api/v1/aliyun/balance-groups/{group_id}/evaluate | 手动立即评估：越过整点边界强制评估一次 |
+| POST | /api/v1/aliyun/balance-groups/{group_id}/manual-switch | 手动切换：跳过差值阈值与最短当班判定，立即切换（body：`tenant_id` 必填，`member_id` 可选、不传切到用量最少的可用成员；目标已是当班/成员停用/组停用/组耗尽/正在切换/无可用成员返回 3002，成员不存在或不属于该组返回 3004；切换顺序与完成通知同自动切换，下班成员按 `off_duty_action` 处理） |
 | POST | /api/v1/aliyun/balance-groups/{group_id}/reset-exhausted | 重置均衡组耗尽 |
 | GET | /api/v1/aliyun/balance-groups/{group_id}/runs | 均衡组评估历史（只读） |
 | POST | /api/v1/aliyun/instances | 新建按量付费实例 |

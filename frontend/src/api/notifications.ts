@@ -63,3 +63,31 @@ export async function testNotification(id: number): Promise<TestSendResult> {
   const resp = await api.post(`/api/v1/notifications/${id}/test`);
   return resp.data as TestSendResult;
 }
+
+/** CDT 通知事件类别（与后端 NOTIFY_EVENT_CATEGORIES 对应） */
+export type NotifyEventCategory =
+  | 'shift'
+  | 'failover'
+  | 'balance'
+  | 'balance_error'
+  | 'recovery'
+  | 'breaker'
+  | 'limit_stop'
+  | 'keepalive'
+  | 'error';
+
+export type NotifyEventSettings = Record<NotifyEventCategory, boolean>;
+
+/** CDT 通知事件开关（无记录的类别默认开） */
+export async function getNotifyEventSettings(): Promise<NotifyEventSettings> {
+  const resp = await api.get('/api/v1/notifications/event-settings');
+  return resp.data as NotifyEventSettings;
+}
+
+/** 更新 CDT 通知事件开关（部分更新，保存即生效） */
+export async function updateNotifyEventSettings(
+  body: Partial<NotifyEventSettings>,
+): Promise<NotifyEventSettings> {
+  const resp = await api.put('/api/v1/notifications/event-settings', body);
+  return resp.data as NotifyEventSettings;
+}
