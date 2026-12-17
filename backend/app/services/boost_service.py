@@ -146,6 +146,39 @@ def _nlb_client(tenant: models.Tenant):
         raise OciApiError(3103, "当前 OCI SDK 不支持 Network Load Balancer", 502)
 
 
+def _list_nat_gateways(network, tenant, compartment_id: str, vcn_id: str) -> list:
+    """跨 compartment 查该 VCN 的 NAT 网关。
+
+    list_nat_gateways 不支持 compartment_id_in_subtree（SDK 直接报错），
+    NAT 网关又不要求与实例同 compartment，只能逐个 compartment 查。
+    查 compartment 列表失败时降级为只查实例所在 compartment。
+    """
+    comp_ids = [compartment_id]
+    root = getattr(tenant, "tenancy_ocid", "") or ""
+    if root:
+        try:
+            identity = oci_factory.get_identity_client(tenant)
+            subs = _call(
+                "查询 compartment 列表", _paginate, identity.list_compartments,
+                compartment_id=root, compartment_id_in_subtree=True,
+                access_level="ANY",
+            )
+            comp_ids = [root] + [c.id for c in subs]
+        except Exception as exc:  # noqa: BLE001 - 降级只查实例 compartment
+            log.warning("查询 compartment 列表失败，只查实例 compartment: %s", exc)
+    gws: list = []
+    seen: set = set()
+    for cid in comp_ids:
+        if cid in seen:
+            continue
+        seen.add(cid)
+        gws.extend(_call(
+            "查询 NAT 网关", _paginate, network.list_nat_gateways,
+            compartment_id=cid, vcn_id=vcn_id,
+        ))
+    return gws
+
+
 def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int):
     tenant = _load_tenant(tenant_id)
     try:
@@ -177,13 +210,7 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
 
         # NAT 网关（复用或创建；创建撞 5xx 时先复查是否已建出，避免重复创建）
         def _find_nat_gw():
-            # NAT 网关不要求与实例同 compartment，跨 compartment 全租户查找复用，
-            # 否则已有网关在别的 compartment 时会误报配额已满（每 VCN 限额很小）
-            root = getattr(tenant, "tenancy_ocid", "") or compartment_id
-            gws = _call(
-                "查询 NAT 网关", _paginate, network.list_nat_gateways,
-                compartment_id=root, compartment_id_in_subtree=True, vcn_id=vcn.id,
-            )
+            gws = _list_nat_gateways(network, tenant, compartment_id, vcn.id)
             return next(
                 (g for g in gws if getattr(g, "lifecycle_state", "") in ("AVAILABLE", "PROVISIONING")),
                 None,
@@ -403,11 +430,7 @@ def _disable_worker(task_id: str, tenant_id: int, instance_id: str, retain_nat_g
             "查询路由表", _paginate, network.list_route_tables,
             compartment_id=compartment_id, vcn_id=vcn.id,
         )
-        root = getattr(tenant, "tenancy_ocid", "") or compartment_id
-        nat_gws = _call(
-            "查询 NAT 网关", _paginate, network.list_nat_gateways,
-            compartment_id=root, compartment_id_in_subtree=True, vcn_id=vcn.id,
-        )
+        nat_gws = _list_nat_gateways(network, tenant, compartment_id, vcn.id)
         nat_rt_ids: set[str] = set()
         # 清空 NAT 路由表规则 / 删除 NAT 网关
         for gw in nat_gws:

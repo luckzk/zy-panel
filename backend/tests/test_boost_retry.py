@@ -6,7 +6,9 @@
 
 运行：cd backend && ./.venv/bin/python -m unittest tests.test_boost_retry -v
 """
+import types
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from oci.exceptions import ServiceError
@@ -125,3 +127,37 @@ class TestTranslateLimitExceeded(unittest.TestCase):
         self.assertIn("创建 NAT 网关失败", err.message)
         self.assertIn("Always Free", err.message)
         self.assertIn("限额为 0", err.message)
+
+
+class TestListNatGateways(unittest.TestCase):
+    def test_searches_all_compartments_without_subtree_kwarg(self):
+        calls = []
+
+        def list_nat_gateways(compartment_id, vcn_id):
+            calls.append(compartment_id)
+            gw = types.SimpleNamespace(id=f"gw-{compartment_id}", lifecycle_state="AVAILABLE")
+            return types.SimpleNamespace(data=[gw], headers={})
+
+        network = types.SimpleNamespace(list_nat_gateways=list_nat_gateways)
+        identity = types.SimpleNamespace(
+            list_compartments=lambda **kw: types.SimpleNamespace(
+                data=[types.SimpleNamespace(id="comp-a"), types.SimpleNamespace(id="comp-b")],
+                headers={},
+            )
+        )
+        tenant = types.SimpleNamespace(tenancy_ocid="ocid1.tenancy.root")
+        with mock.patch.object(boost_service.oci_factory, "get_identity_client", return_value=identity):
+            gws = boost_service._list_nat_gateways(network, tenant, "comp-a", "vcn-1")
+        self.assertEqual(calls, ["ocid1.tenancy.root", "comp-a", "comp-b"])
+        self.assertEqual(len(gws), 3)
+
+    def test_falls_back_to_instance_compartment(self):
+        network = types.SimpleNamespace(
+            list_nat_gateways=lambda compartment_id, vcn_id: types.SimpleNamespace(data=[], headers={})
+        )
+        tenant = types.SimpleNamespace(tenancy_ocid="ocid1.tenancy.root")
+        with mock.patch.object(
+            boost_service.oci_factory, "get_identity_client", side_effect=RuntimeError("boom")
+        ):
+            gws = boost_service._list_nat_gateways(network, tenant, "comp-a", "vcn-1")
+        self.assertEqual(gws, [])
