@@ -48,15 +48,49 @@ def _translate(exc: ServiceError, op: str) -> OciApiError:
     if status == 401:
         return OciApiError(3101, f"{op}失败：OCI 认证失败", 502)
     if status == 429:
-        return OciApiError(3102, f"{op}失败：OCI 接口限流，请稍后重试", 502)
-    return OciApiError(3103, f"{op}失败：[{exc.code}] {str(exc.message)[:200]}", 502)
+        return OciApiError(3102, f"{op}失败：OCI 接口限流，多次重试仍未成功，请稍后重试", 502)
+    return OciApiError(
+        3103, f"{op}失败：[{status} {exc.code}] {str(exc.message)[:200]}", 502
+    )
+
+
+def _retryable(status: int | None) -> bool:
+    """OCI 临时性错误：429 限流与 5xx 服务端错误可重试，其余（401/403/404/配额等）立即失败。"""
+    return status == 429 or (status or 0) >= 500
+
+
+def _call(step: str, fn, *args, attempts: int = 5, base_delay: int = 5,
+          max_delay: int = 60, **kwargs):
+    """执行一次 OCI 调用：429/5xx 指数退避重试，最终失败抛带步骤名的 OciApiError。
+
+    2026-12-17 实测：virtual_network 返回 503 ServiceUnavailable 时裸调用直接
+    杀死整个 500M 任务且看不出死在哪一步，故所有 OCI 调用统一走这里。
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn(*args, **kwargs)
+        except ServiceError as exc:
+            if _retryable(exc.status) and attempt < attempts:
+                delay = min(base_delay * 2 ** (attempt - 1), max_delay)
+                log.warning(
+                    "500M 任务「%s」第 %d/%d 次失败（%s %s），%d 秒后重试",
+                    step, attempt, attempts, exc.status, exc.code, delay,
+                )
+                time.sleep(delay)
+                continue
+            raise _translate(exc, step) from exc
 
 
 def _wait(get_state, name: str, timeout: int = 300):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if get_state() in ("AVAILABLE", "ACTIVE", "ATTACHED"):
-            return
+        try:
+            if get_state() in ("AVAILABLE", "ACTIVE", "ATTACHED"):
+                return
+        except ServiceError as exc:
+            if not _retryable(exc.status):
+                raise _translate(exc, f"等待{name}就绪") from exc
+            log.warning("等待%s就绪时查询失败（%s %s），继续等待", name, exc.status, exc.code)
         time.sleep(5)
     raise OciApiError(3104, f"{name} 长时间未就绪", 504)
 
@@ -111,7 +145,7 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
         compute = oci_factory.get_compute_client(tenant)
         nlb_client = _nlb_client(tenant)
 
-        inst = compute.get_instance(instance_id).data
+        inst = _call("查询实例", compute.get_instance, instance_id).data
         shape = inst.shape or ""
         if "AMD" not in shape.upper() and "E2" not in shape and "E3" not in shape and "E4" not in shape:
             raise OciApiError(3103, f"该实例 Shape（{shape}）不支持一键 500M，仅支持 AMD 机型", 400)
@@ -119,32 +153,52 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
         name = inst.display_name
 
         # VNIC / 私网 IP / VCN
-        atts = _paginate(compute.list_vnic_attachments, compartment_id=compartment_id, instance_id=instance_id, limit=10)
+        atts = _call(
+            "查询实例 VNIC 附件", _paginate, compute.list_vnic_attachments,
+            compartment_id=compartment_id, instance_id=instance_id, limit=10,
+        )
         primary = next((a for a in atts if getattr(a, "lifecycle_state", "") == "ATTACHED"), None) or (atts[0] if atts else None)
         if primary is None:
             raise OciApiError(3103, "实例没有 VNIC", 502)
-        vnic = network.get_vnic(primary.vnic_id).data
-        priv_ips = network.list_private_ips(vnic_id=vnic.id).data
+        vnic = _call("查询 VNIC", network.get_vnic, primary.vnic_id).data
+        priv_ips = _call("查询 VNIC 私网 IP", network.list_private_ips, vnic_id=vnic.id).data
         private_ip = priv_ips[0].ip_address if priv_ips else vnic.private_ip
-        vcn = network.get_vcn(network.get_subnet(vnic.subnet_id).data.vcn_id).data
+        subnet = _call("查询子网", network.get_subnet, vnic.subnet_id).data
+        vcn = _call("查询 VCN", network.get_vcn, subnet.vcn_id).data
         subnet_id = vnic.subnet_id
 
-        # NAT 网关（复用或创建）
-        nat_gws = _paginate(
-            network.list_nat_gateways, compartment_id=compartment_id, vcn_id=vcn.id
-        )
-        nat_gw = next((g for g in nat_gws if getattr(g, "lifecycle_state", "") == "AVAILABLE"), None)
+        # NAT 网关（复用或创建；创建撞 5xx 时先复查是否已建出，避免重复创建）
+        def _find_nat_gw():
+            gws = _call(
+                "查询 NAT 网关", _paginate, network.list_nat_gateways,
+                compartment_id=compartment_id, vcn_id=vcn.id,
+            )
+            return next(
+                (g for g in gws if getattr(g, "lifecycle_state", "") in ("AVAILABLE", "PROVISIONING")),
+                None,
+            )
+
+        nat_gw = _find_nat_gw()
         if nat_gw is None:
-            nat_gw = network.create_nat_gateway(
-                oci.core.models.CreateNatGatewayDetails(
-                    compartment_id=compartment_id, vcn_id=vcn.id, display_name="nat-gateway"
-                )
-            ).data
+            try:
+                nat_gw = _call(
+                    "创建 NAT 网关", network.create_nat_gateway,
+                    oci.core.models.CreateNatGatewayDetails(
+                        compartment_id=compartment_id, vcn_id=vcn.id, display_name="nat-gateway"
+                    ),
+                    attempts=3,
+                ).data
+            except OciApiError:
+                nat_gw = _find_nat_gw()
+                if nat_gw is None:
+                    raise
+                log.warning("创建 NAT 网关报错但复查已存在（%s），复用", nat_gw.id)
             _wait(lambda: network.get_nat_gateway(nat_gw.id).data.lifecycle_state, "NAT 网关")
 
         # 查找已有的 NAT 路由表（0.0.0.0/0 -> 该 NAT 网关）
-        route_tables = _paginate(
-            network.list_route_tables, compartment_id=compartment_id, vcn_id=vcn.id
+        route_tables = _call(
+            "查询路由表", _paginate, network.list_route_tables,
+            compartment_id=compartment_id, vcn_id=vcn.id,
         )
         nat_rt = None
         for rt in route_tables:
@@ -159,7 +213,10 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
                 break
         # 同一租户已有其他 AMD 实例绑定 NAT 路由表则拒绝（避免互相影响）
         if nat_rt is not None:
-            instances = _paginate(compute.list_instances, compartment_id=compartment_id)
+            instances = _call(
+                "查询实例列表", _paginate, compute.list_instances,
+                compartment_id=compartment_id,
+            )
             for other in instances:
                 if other.id == instance_id:
                     continue
@@ -167,11 +224,14 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
                 if "AMD" not in osh and "E2" not in osh and "E3" not in osh and "E4" not in osh:
                     continue
                 try:
-                    oatts = _paginate(compute.list_vnic_attachments, compartment_id=other.compartment_id, instance_id=other.id, limit=5)
+                    oatts = _call(
+                        "查询其他实例 VNIC 附件", _paginate, compute.list_vnic_attachments,
+                        compartment_id=other.compartment_id, instance_id=other.id, limit=5,
+                    )
                     op = next((a for a in oatts if getattr(a, "lifecycle_state", "") == "ATTACHED"), None)
                     if op is None:
                         continue
-                    ov = network.get_vnic(op.vnic_id).data
+                    ov = _call("查询其他实例 VNIC", network.get_vnic, op.vnic_id).data
                     if getattr(ov, "route_table_id", None) == nat_rt.id:
                         raise OciApiError(3103, f"已有其他 AMD 实例（{other.display_name}）绑定 NAT 路由表", 400)
                 except OciApiError:
@@ -180,13 +240,13 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
                     continue
 
         # 删除已有 NLB
-        try:
-            nlbs = nlb_client.list_network_load_balancers(compartment_id=compartment_id).data.items or []
-        except ServiceError as exc:
-            raise _translate(exc, "查询网络负载均衡器")
+        nlbs = _call(
+            "查询网络负载均衡器", nlb_client.list_network_load_balancers,
+            compartment_id=compartment_id,
+        ).data.items or []
         for n in nlbs:
             try:
-                nlb_client.delete_network_load_balancer(n.id)
+                _call("删除旧网络负载均衡器", nlb_client.delete_network_load_balancer, n.id)
             except Exception as exc:
                 log.warning("删除旧 NLB %s 失败: %s", n.id, exc)
 
@@ -194,54 +254,47 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
         import datetime as _dt
 
         nlb_name = "nlb-" + _dt.datetime.now().strftime("%Y%m%d%H%M%S")
-        nlb = None
-        for attempt in range(10):
-            try:
-                nlb = nlb_client.create_network_load_balancer(
-                    oci.network_load_balancer.models.CreateNetworkLoadBalancerDetails(
-                        display_name=nlb_name,
-                        compartment_id=compartment_id,
-                        is_private=False,
-                        subnet_id=subnet_id,
-                        listeners={
-                            "listener1": oci.network_load_balancer.models.ListenerDetails(
-                                name="listener1",
-                                default_backend_set_name="backend1",
-                                protocol="TCP_AND_UDP",
-                                port=0,
-                            )
-                        },
-                        backend_sets={
-                            "backend1": oci.network_load_balancer.models.BackendSetDetails(
-                                policy="TWO_TUPLE",
-                                is_preserve_source=True,
-                                is_fail_open=True,
-                                health_checker=oci.network_load_balancer.models.HealthChecker(
-                                    protocol="TCP", port=ssh_port
-                                ),
-                                backends=[
-                                    oci.network_load_balancer.models.Backend(
-                                        target_id=instance_id,
-                                        ip_address=private_ip,
-                                        port=0,
-                                        weight=1,
-                                    )
-                                ],
-                            )
-                        },
+        nlb = _call(
+            "创建网络负载均衡器", nlb_client.create_network_load_balancer,
+            oci.network_load_balancer.models.CreateNetworkLoadBalancerDetails(
+                display_name=nlb_name,
+                compartment_id=compartment_id,
+                is_private=False,
+                subnet_id=subnet_id,
+                listeners={
+                    "listener1": oci.network_load_balancer.models.ListenerDetails(
+                        name="listener1",
+                        default_backend_set_name="backend1",
+                        protocol="TCP_AND_UDP",
+                        port=0,
                     )
-                ).data
-                break
-            except ServiceError as exc:
-                log.warning("创建 NLB 第 %d 次失败: %s", attempt + 1, exc.message)
-                time.sleep(30)
-        if nlb is None:
-            raise OciApiError(3103, "创建网络负载均衡器重试 10 次均失败", 502)
+                },
+                backend_sets={
+                    "backend1": oci.network_load_balancer.models.BackendSetDetails(
+                        policy="TWO_TUPLE",
+                        is_preserve_source=True,
+                        is_fail_open=True,
+                        health_checker=oci.network_load_balancer.models.HealthChecker(
+                            protocol="TCP", port=ssh_port
+                        ),
+                        backends=[
+                            oci.network_load_balancer.models.Backend(
+                                target_id=instance_id,
+                                ip_address=private_ip,
+                                port=0,
+                                weight=1,
+                            )
+                        ],
+                    )
+                },
+            ),
+            attempts=10, base_delay=30, max_delay=30,
+        ).data
         _wait(
             lambda: nlb_client.get_network_load_balancer(nlb.id).data.lifecycle_state,
             "网络负载均衡器",
         )
-        nlb_full = nlb_client.get_network_load_balancer(nlb.id).data
+        nlb_full = _call("查询网络负载均衡器详情", nlb_client.get_network_load_balancer, nlb.id).data
         public_ip = None
         for ip in getattr(nlb_full, "ip_addresses", None) or []:
             addr = getattr(ip, "ip_address", "")
@@ -251,7 +304,8 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
 
         # 创建/复用 NAT 路由表
         if nat_rt is None:
-            nat_rt = network.create_route_table(
+            nat_rt = _call(
+                "创建 NAT 路由表", network.create_route_table,
                 oci.core.models.CreateRouteTableDetails(
                     compartment_id=compartment_id,
                     vcn_id=vcn.id,
@@ -263,19 +317,20 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
                             network_entity_id=nat_gw.id,
                         )
                     ],
-                )
+                ),
+                attempts=3,
             ).data
             _wait(lambda: network.get_route_table(nat_rt.id).data.lifecycle_state, "NAT 路由表")
 
         # VNIC 绑定 NAT 路由表 + 跳过源/目检查
-        network.update_vnic(
-            vnic.id,
+        _call(
+            "VNIC 绑定 NAT 路由表", network.update_vnic, vnic.id,
             oci.core.models.UpdateVnicDetails(skip_source_dest_check=True, route_table_id=nat_rt.id),
         )
 
         # 安全组放行全端口（内网段 + IPv6）
         try:
-            sl = network.get_security_list(vcn.default_security_list_id).data
+            sl = _call("查询安全组", network.get_security_list, vcn.default_security_list_id).data
             ingress = list(sl.ingress_security_rules or [])
             egress = list(sl.egress_security_rules or [])
             for cidr in ("10.0.0.0/16", "::/0"):
@@ -291,7 +346,8 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
                             destination=cidr, destination_type="CIDR_BLOCK", protocol="all"
                         )
                     )
-            network.update_security_list(
+            _call(
+                "放行安全组", network.update_security_list,
                 vcn.default_security_list_id,
                 oci.core.models.UpdateSecurityListDetails(
                     ingress_security_rules=ingress, egress_security_rules=egress
@@ -320,18 +376,26 @@ def _disable_worker(task_id: str, tenant_id: int, instance_id: str, retain_nat_g
         compute = oci_factory.get_compute_client(tenant)
         nlb_client = _nlb_client(tenant)
 
-        inst = compute.get_instance(instance_id).data
+        inst = _call("查询实例", compute.get_instance, instance_id).data
         compartment_id = inst.compartment_id
         name = inst.display_name
-        atts = _paginate(compute.list_vnic_attachments, compartment_id=compartment_id, instance_id=instance_id, limit=10)
-        primary = next((a for a in atts if getattr(a, "lifecycle_state", "") == "ATTACHED"), None) or (atts[0] if atts else None)
-        vnic = network.get_vnic(primary.vnic_id).data
-        vcn = network.get_vcn(network.get_subnet(vnic.subnet_id).data.vcn_id).data
-
-        route_tables = _paginate(
-            network.list_route_tables, compartment_id=compartment_id, vcn_id=vcn.id
+        atts = _call(
+            "查询实例 VNIC 附件", _paginate, compute.list_vnic_attachments,
+            compartment_id=compartment_id, instance_id=instance_id, limit=10,
         )
-        nat_gws = _paginate(network.list_nat_gateways, compartment_id=compartment_id, vcn_id=vcn.id)
+        primary = next((a for a in atts if getattr(a, "lifecycle_state", "") == "ATTACHED"), None) or (atts[0] if atts else None)
+        vnic = _call("查询 VNIC", network.get_vnic, primary.vnic_id).data
+        subnet = _call("查询子网", network.get_subnet, vnic.subnet_id).data
+        vcn = _call("查询 VCN", network.get_vcn, subnet.vcn_id).data
+
+        route_tables = _call(
+            "查询路由表", _paginate, network.list_route_tables,
+            compartment_id=compartment_id, vcn_id=vcn.id,
+        )
+        nat_gws = _call(
+            "查询 NAT 网关", _paginate, network.list_nat_gateways,
+            compartment_id=compartment_id, vcn_id=vcn.id,
+        )
         nat_rt_ids: set[str] = set()
         # 清空 NAT 路由表规则 / 删除 NAT 网关
         for gw in nat_gws:
@@ -346,20 +410,21 @@ def _disable_worker(task_id: str, tenant_id: int, instance_id: str, retain_nat_g
                 ):
                     nat_rt_ids.add(rt.id)
                     if not retain_nat_gw:
-                        network.update_route_table(
-                            rt.id, oci.core.models.UpdateRouteTableDetails(route_rules=[])
+                        _call(
+                            "清空 NAT 路由表规则", network.update_route_table,
+                            rt.id, oci.core.models.UpdateRouteTableDetails(route_rules=[]),
                         )
             if not retain_nat_gw:
                 try:
-                    network.delete_nat_gateway(gw.id)
+                    _call("删除 NAT 网关", network.delete_nat_gateway, gw.id)
                 except Exception as exc:
                     log.warning("删除 NAT 网关 %s 失败: %s", gw.id, exc)
 
         # VNIC 绑回普通路由表（第一个非 NAT 路由表）
         fallback_rt = next((rt for rt in route_tables if rt.id not in nat_rt_ids), None)
         if fallback_rt is not None:
-            network.update_vnic(
-                vnic.id,
+            _call(
+                "VNIC 绑回普通路由表", network.update_vnic, vnic.id,
                 oci.core.models.UpdateVnicDetails(
                     skip_source_dest_check=True, route_table_id=fallback_rt.id
                 ),
@@ -367,19 +432,19 @@ def _disable_worker(task_id: str, tenant_id: int, instance_id: str, retain_nat_g
         # 删除 NAT 路由表
         for rt_id in nat_rt_ids:
             try:
-                network.delete_route_table(rt_id)
+                _call("删除 NAT 路由表", network.delete_route_table, rt_id)
             except Exception as exc:
                 log.warning("删除 NAT 路由表 %s 失败: %s", rt_id, exc)
 
         # 删除 NLB
         if not retain_nlb:
-            try:
-                nlbs = nlb_client.list_network_load_balancers(compartment_id=compartment_id).data.items or []
-            except ServiceError as exc:
-                raise _translate(exc, "查询网络负载均衡器")
+            nlbs = _call(
+                "查询网络负载均衡器", nlb_client.list_network_load_balancers,
+                compartment_id=compartment_id,
+            ).data.items or []
             for n in nlbs:
                 try:
-                    nlb_client.delete_network_load_balancer(n.id)
+                    _call("删除网络负载均衡器", nlb_client.delete_network_load_balancer, n.id)
                 except Exception as exc:
                     log.warning("删除 NLB %s 失败: %s", n.id, exc)
 
