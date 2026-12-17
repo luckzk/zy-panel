@@ -49,6 +49,14 @@ def _translate(exc: ServiceError, op: str) -> OciApiError:
         return OciApiError(3101, f"{op}失败：OCI 认证失败", 502)
     if status == 429:
         return OciApiError(3102, f"{op}失败：OCI 接口限流，多次重试仍未成功，请稍后重试", 502)
+    if exc.code == "LimitExceeded" and "NAT gateway" in str(exc.message):
+        return OciApiError(
+            3103,
+            f"{op}失败：该 VCN 的 NAT 网关配额已满。Always Free 账号的 NAT 网关"
+            "限额为 0，无法新建；升级为付费（PAYG）账号后限额会放开，"
+            "或复用 VCN 里已有的 NAT 网关。可在 OCI 控制台「治理 → 限额、配额和用量」核对",
+            502,
+        )
     return OciApiError(
         3103, f"{op}失败：[{status} {exc.code}] {str(exc.message)[:200]}", 502
     )
@@ -169,9 +177,12 @@ def _enable_worker(task_id: str, tenant_id: int, instance_id: str, ssh_port: int
 
         # NAT 网关（复用或创建；创建撞 5xx 时先复查是否已建出，避免重复创建）
         def _find_nat_gw():
+            # NAT 网关不要求与实例同 compartment，跨 compartment 全租户查找复用，
+            # 否则已有网关在别的 compartment 时会误报配额已满（每 VCN 限额很小）
+            root = getattr(tenant, "tenancy_ocid", "") or compartment_id
             gws = _call(
                 "查询 NAT 网关", _paginate, network.list_nat_gateways,
-                compartment_id=compartment_id, vcn_id=vcn.id,
+                compartment_id=root, compartment_id_in_subtree=True, vcn_id=vcn.id,
             )
             return next(
                 (g for g in gws if getattr(g, "lifecycle_state", "") in ("AVAILABLE", "PROVISIONING")),
@@ -392,9 +403,10 @@ def _disable_worker(task_id: str, tenant_id: int, instance_id: str, retain_nat_g
             "查询路由表", _paginate, network.list_route_tables,
             compartment_id=compartment_id, vcn_id=vcn.id,
         )
+        root = getattr(tenant, "tenancy_ocid", "") or compartment_id
         nat_gws = _call(
             "查询 NAT 网关", _paginate, network.list_nat_gateways,
-            compartment_id=compartment_id, vcn_id=vcn.id,
+            compartment_id=root, compartment_id_in_subtree=True, vcn_id=vcn.id,
         )
         nat_rt_ids: set[str] = set()
         # 清空 NAT 路由表规则 / 删除 NAT 网关

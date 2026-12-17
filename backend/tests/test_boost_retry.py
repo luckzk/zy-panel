@@ -116,3 +116,12 @@ class TestWait(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTranslateLimitExceeded(unittest.TestCase):
+    def test_nat_gateway_limit_friendly_message(self):
+        exc = svc(400, "LimitExceeded", "NAT gateway limit per VCN reached")
+        err = boost_service._translate(exc, "创建 NAT 网关")
+        self.assertIn("创建 NAT 网关失败", err.message)
+        self.assertIn("Always Free", err.message)
+        self.assertIn("限额为 0", err.message)
